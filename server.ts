@@ -1037,6 +1037,7 @@ async function startServer() {
       const requestedAnggotaId = String(req.body?.anggotaId || '').trim();
       let finalKategori = cleanKategori;
       let finalNamaAnggota = cleanNamaAnggota;
+      let verifiedAnggotaId = '';
       if (requestedAnggotaId && requestedAnggotaId !== 'UMUM') {
         const anggotaRow = anggotaTable.rows.find((a) => {
           const rowId = a.data.ID || `ROW_${a.rowNumber}`;
@@ -1049,6 +1050,7 @@ async function startServer() {
           return sameKpm || sameKK;
         });
         if (anggotaRow) {
+          verifiedAnggotaId = anggotaRow.data.ID || `ROW_${anggotaRow.rowNumber}`;
           const dbKat = String(anggotaRow.data.Kategori || '').trim().toUpperCase();
           if (['HAMIL', 'AUD', 'LANSIA', 'DISABILITAS'].includes(dbKat)) {
             finalKategori = dbKat;
@@ -1062,7 +1064,9 @@ async function startServer() {
 
       const rootFotoFolder = await findOrCreateDriveFolder(FOTO_FOLDER_NAME, null, workspaceToken);
       const tahapFotoFolder = await findOrCreateDriveFolder(kodeTahap, rootFotoFolder, workspaceToken);
-      const safeFileName = `FOTO_${kodeTahap}_${cleanBulan.replace(/[^a-zA-Z0-9]/g, '')}_${Date.now()}.${ext}`;
+      const safeAnggotaPart =
+        verifiedAnggotaId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60) || 'UMUM';
+      const safeFileName = `${cleanNoKK}-${safeAnggotaPart}.${ext}`;
       const uploaded = await uploadMultipartToDrive(
         safeFileName,
         mimeType,
