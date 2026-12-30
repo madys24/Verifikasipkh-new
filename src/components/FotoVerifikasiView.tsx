@@ -47,11 +47,15 @@ const AuthDriveImage: React.FC<{
     let active = true;
     let objectUrl: string | null = null;
 
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${sessionToken}`,
+    };
+    if (workspaceToken) {
+      headers['X-Workspace-Token'] = workspaceToken;
+    }
+
     fetch(`/api/drive/image/${encodeURIComponent(fileId)}`, {
-      headers: {
-        Authorization: `Bearer ${sessionToken}`,
-        'X-Workspace-Token': workspaceToken,
-      },
+      headers,
     })
       .then((res) => {
         if (!res.ok) throw new Error('Gagal memuat foto');

@@ -9,6 +9,8 @@ import {
   Image as ImageIcon,
   Search,
   Users,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { compressImageFile } from '../lib/exportUtils';
@@ -34,11 +36,70 @@ interface VerifiedKKData {
   members: VerifiedMember[];
 }
 
+interface ReceiptInfo {
+  id: string;
+  kodeTahap: string;
+  tanggal: string;
+  bulanVerifikasi: string;
+}
+
+interface MemberReportDraft {
+  slotId: string;
+  anggotaId?: string;
+  kategori: KategoriFoto;
+  namaAnggota: string;
+  dbHasName: boolean;
+  jenisKegiatan: JenisKegiatan;
+  catatan: string;
+  fotoDataUrl: string | null;
+  fotoFileName: string;
+  fotoSizeBytes: number;
+  isCompressing: boolean;
+  error: string | null;
+  receipt: ReceiptInfo | null;
+}
+
 interface PublicLaporFormProps {
   portalStatus: PublicPortalStatus;
   serverError?: string | null;
   onRefreshStatus: () => void;
   onBackHome: () => void;
+}
+
+function makeDraftFromMember(member: VerifiedMember): MemberReportDraft {
+  return {
+    slotId: member.id,
+    anggotaId: member.id,
+    kategori: member.kategori,
+    namaAnggota: member.namaAnggota || '',
+    dbHasName: Boolean(member.namaAnggota && member.namaAnggota.trim()),
+    jenisKegiatan: 'Posyandu',
+    catatan: '',
+    fotoDataUrl: null,
+    fotoFileName: '',
+    fotoSizeBytes: 0,
+    isCompressing: false,
+    error: null,
+    receipt: null,
+  };
+}
+
+function makeUmumDraft(): MemberReportDraft {
+  return {
+    slotId: 'UMUM',
+    anggotaId: undefined,
+    kategori: 'UMUM',
+    namaAnggota: '',
+    dbHasName: false,
+    jenisKegiatan: 'Kegiatan Positif',
+    catatan: '',
+    fotoDataUrl: null,
+    fotoFileName: '',
+    fotoSizeBytes: 0,
+    isCompressing: false,
+    error: null,
+    receipt: null,
+  };
 }
 
 export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
@@ -56,47 +117,48 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
   const [noKK, setNoKK] = useState('');
   const [bulanVerifikasi, setBulanVerifikasi] = useState(bulanOptions[0] || '');
 
-  // KK verification & synced AnggotaKesehatan list
+  // KK verification & synced per-member report drafts
   const [isCheckingKK, setIsCheckingKK] = useState(false);
   const [kkError, setKkError] = useState<string | null>(null);
   const [verifiedData, setVerifiedData] = useState<VerifiedKKData | null>(null);
-  const [selectedAnggotaId, setSelectedAnggotaId] = useState<string>('');
+  const [drafts, setDrafts] = useState<MemberReportDraft[]>([]);
 
-  const [kategori, setKategori] = useState<KategoriFoto>('AUD');
-  const [jenisKegiatan, setJenisKegiatan] = useState<JenisKegiatan>('Posyandu');
-  const [namaAnggota, setNamaAnggota] = useState('');
-  const [catatan, setCatatan] = useState('');
-  const [fotoDataUrl, setFotoDataUrl] = useState<string | null>(null);
-  const [fotoFileName, setFotoFileName] = useState<string>('');
-  const [fotoSizeBytes, setFotoSizeBytes] = useState<number>(0);
-  const [isCompressing, setIsCompressing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState<{
-    id: string;
-    kodeTahap: string;
-    tanggal: string;
-    bulanVerifikasi: string;
+  const [sendProgress, setSendProgress] = useState<{
+    current: number;
+    total: number;
+    label: string;
   } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [allSubmitted, setAllSubmitted] = useState(false);
 
-  // Separate refs so Android/iOS can open EITHER Camera OR Photo Gallery
-  const cameraInputRef = useRef<HTMLInputElement>(null);
-  const galleryInputRef = useRef<HTMLInputElement>(null);
+  // Per-slot file input refs so each member has independent Camera & Gallery pickers
+  const cameraInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const galleryInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const effectiveBulan = bulanVerifikasi || bulanOptions[0] || '';
   const effectiveDesa = desa || portalStatus.desaList[0] || '';
 
   const clearVerification = () => {
     setVerifiedData(null);
-    setSelectedAnggotaId('');
+    setDrafts([]);
     setKkError(null);
-    setNamaAnggota('');
+    setError(null);
+    setAllSubmitted(false);
+    setSendProgress(null);
+  };
+
+  const updateDraft = (slotId: string, patch: Partial<MemberReportDraft>) => {
+    setDrafts((prev) =>
+      prev.map((d) => (d.slotId === slotId ? { ...d, ...patch } : d))
+    );
   };
 
   const handleCheckKK = async () => {
     const cleanKK = noKK.replace(/\D+/g, '');
     setKkError(null);
     setError(null);
+    setAllSubmitted(false);
     if (!effectiveDesa) {
       setKkError('Silakan pilih desa domisili terlebih dahulu.');
       return;
@@ -108,74 +170,98 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
 
     setIsCheckingKK(true);
     try {
-      const res = await apiRequest<
+      const res = await apiRequest<{ ok: boolean } & VerifiedKKData>(
+        '/api/public/cek-kk',
         {
-          ok: boolean;
-        } & VerifiedKKData
-      >('/api/public/cek-kk', {
-        method: 'POST',
-        body: JSON.stringify({
-          desa: effectiveDesa,
-          noKK: cleanKK,
-        }),
-      });
+          method: 'POST',
+          body: JSON.stringify({
+            desa: effectiveDesa,
+            noKK: cleanKK,
+          }),
+        }
+      );
+      const members = res.members || [];
       setVerifiedData({
         kodeTahap: res.kodeTahap,
         desa: res.desa,
         namaPengurus: res.namaPengurus,
-        members: res.members || [],
+        members,
       });
-      if (res.members && res.members.length > 0) {
-        const first = res.members[0];
-        setSelectedAnggotaId(first.id || 'MEMBER_0');
-        setKategori(first.kategori);
-        setNamaAnggota(first.namaAnggota || '');
+      if (members.length > 0) {
+        setDrafts(members.map(makeDraftFromMember));
       } else {
-        setSelectedAnggotaId('UMUM');
-        setKategori('UMUM');
-        setNamaAnggota('');
+        setDrafts([makeUmumDraft()]);
       }
     } catch (err) {
       setVerifiedData(null);
-      setSelectedAnggotaId('');
+      setDrafts([]);
       setKkError(
-        err instanceof Error ? err.message : 'Gagal memeriksa No. KK pada database.'
+        err instanceof Error
+          ? err.message
+          : 'Gagal memeriksa No. KK pada database.'
       );
     } finally {
       setIsCheckingKK(false);
     }
   };
 
-  const handleSelectMember = (member: VerifiedMember | 'UMUM') => {
-    if (member === 'UMUM') {
-      setSelectedAnggotaId('UMUM');
-      setKategori('UMUM');
-      setNamaAnggota('');
-      return;
-    }
-    setSelectedAnggotaId(member.id);
-    setKategori(member.kategori);
-    setNamaAnggota(member.namaAnggota || '');
+  const handleAddUmumSlot = () => {
+    setDrafts((prev) => {
+      if (prev.some((d) => d.slotId === 'UMUM')) return prev;
+      return [...prev, makeUmumDraft()];
+    });
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleRemoveUmumSlot = () => {
+    setDrafts((prev) => prev.filter((d) => d.slotId !== 'UMUM'));
+  };
+
+  const handleFileChange = async (
+    slotId: string,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
     const file = e.target.files?.[0];
     // Reset input value so picking the same image again still triggers onChange
     e.target.value = '';
     if (!file) return;
     setError(null);
-    setIsCompressing(true);
+    updateDraft(slotId, { isCompressing: true, error: null });
     try {
       const compressed = await compressImageFile(file);
-      setFotoDataUrl(compressed.dataUrl);
-      setFotoSizeBytes(compressed.sizeBytes);
-      setFotoFileName(file.name);
+      updateDraft(slotId, {
+        fotoDataUrl: compressed.dataUrl,
+        fotoSizeBytes: compressed.sizeBytes,
+        fotoFileName: file.name,
+        isCompressing: false,
+        error: null,
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal memproses foto.');
-    } finally {
-      setIsCompressing(false);
+      updateDraft(slotId, {
+        isCompressing: false,
+        error: err instanceof Error ? err.message : 'Gagal memproses foto.',
+      });
     }
   };
+
+  const handleClearPhoto = (slotId: string) => {
+    updateDraft(slotId, {
+      fotoDataUrl: null,
+      fotoFileName: '',
+      fotoSizeBytes: 0,
+      error: null,
+    });
+    if (cameraInputRefs.current[slotId]) {
+      cameraInputRefs.current[slotId]!.value = '';
+    }
+    if (galleryInputRefs.current[slotId]) {
+      galleryInputRefs.current[slotId]!.value = '';
+    }
+  };
+
+  const readyToSendDrafts = drafts.filter((d) => d.fotoDataUrl && !d.receipt);
+  const sentDrafts = drafts.filter((d) => Boolean(d.receipt));
+  const anyCompressing = drafts.some((d) => d.isCompressing);
+  const hasUmumSlot = drafts.some((d) => d.slotId === 'UMUM');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -190,70 +276,93 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
       return;
     }
     if (!verifiedData) {
-      setError('Silakan tekan tombol "Cek No. KK & Muat Anggota" terlebih dahulu.');
+      setError('Silakan tekan tombol "Cek KK & Anggota" terlebih dahulu.');
       return;
     }
-    if (!fotoDataUrl) {
-      setError('Silakan ambil foto dari kamera atau pilih dari galeri HP terlebih dahulu.');
+    if (readyToSendDrafts.length === 0) {
+      setError(
+        'Silakan lampirkan foto kegiatan untuk minimal 1 anggota (dari kamera atau galeri HP).'
+      );
       return;
     }
 
     setIsSubmitting(true);
-    try {
-      const res = await apiRequest<{
-        ok: boolean;
-        id: string;
-        kodeTahap: string;
-        tanggal: string;
-        bulanVerifikasi: string;
-      }>('/api/public/lapor', {
-        method: 'POST',
-        body: JSON.stringify({
-          desa: effectiveDesa,
-          noKK: cleanKK,
-          bulanVerifikasi: effectiveBulan,
-          anggotaId:
-            selectedAnggotaId && selectedAnggotaId !== 'UMUM'
-              ? selectedAnggotaId
-              : undefined,
-          kategori,
-          jenisKegiatan,
-          namaAnggota,
-          catatan,
-          fotoDataUrl,
-        }),
+    let failedCount = 0;
+
+    for (let i = 0; i < readyToSendDrafts.length; i += 1) {
+      const draft = readyToSendDrafts[i];
+      const displayLabel =
+        draft.namaAnggota.trim() ||
+        (draft.kategori === 'UMUM'
+          ? 'Umum / Kegiatan KPM'
+          : KATEGORI_LABEL[draft.kategori]);
+
+      setSendProgress({
+        current: i + 1,
+        total: readyToSendDrafts.length,
+        label: displayLabel,
       });
-      setReceipt({
-        id: res.id,
-        kodeTahap: res.kodeTahap,
-        tanggal: res.tanggal,
-        bulanVerifikasi: res.bulanVerifikasi,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal mengirim laporan foto.');
-    } finally {
-      setIsSubmitting(false);
+      updateDraft(draft.slotId, { error: null });
+
+      try {
+        const res = await apiRequest<{
+          ok: boolean;
+          id: string;
+          kodeTahap: string;
+          tanggal: string;
+          bulanVerifikasi: string;
+        }>('/api/public/lapor', {
+          method: 'POST',
+          body: JSON.stringify({
+            desa: effectiveDesa,
+            noKK: cleanKK,
+            bulanVerifikasi: effectiveBulan,
+            anggotaId: draft.anggotaId,
+            kategori: draft.kategori,
+            jenisKegiatan: draft.jenisKegiatan,
+            namaAnggota: draft.namaAnggota,
+            catatan: draft.catatan,
+            fotoDataUrl: draft.fotoDataUrl,
+          }),
+        });
+        updateDraft(draft.slotId, {
+          receipt: {
+            id: res.id,
+            kodeTahap: res.kodeTahap,
+            tanggal: res.tanggal,
+            bulanVerifikasi: res.bulanVerifikasi,
+          },
+          error: null,
+        });
+      } catch (err) {
+        failedCount += 1;
+        updateDraft(draft.slotId, {
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Gagal mengirim laporan foto ini.',
+        });
+      }
+    }
+
+    setSendProgress(null);
+    setIsSubmitting(false);
+
+    if (failedCount === 0) {
+      setAllSubmitted(true);
+    } else {
+      setError(
+        `${failedCount} foto gagal terkirim. Foto yang sudah bertanda "Terkirim" aman dan tidak akan dikirim ganda — silakan coba kirim ulang foto yang gagal.`
+      );
     }
   };
 
   const handleReset = () => {
-    setReceipt(null);
     setNoKK('');
     clearVerification();
-    setCatatan('');
-    setFotoDataUrl(null);
-    setFotoFileName('');
-    setFotoSizeBytes(0);
-    setError(null);
-    if (cameraInputRef.current) cameraInputRef.current.value = '';
-    if (galleryInputRef.current) galleryInputRef.current.value = '';
+    cameraInputRefs.current = {};
+    galleryInputRefs.current = {};
   };
-
-  const selectedMemberObj = verifiedData?.members.find((m) => m.id === selectedAnggotaId);
-  const showManualNameInput =
-    selectedAnggotaId === 'UMUM' ||
-    !selectedMemberObj ||
-    !selectedMemberObj.namaAnggota;
 
   return (
     <div className="min-h-screen bg-[#f8fafc] flex flex-col">
@@ -313,41 +422,74 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
               dan tidak menerima unggahan foto baru.
             </p>
           </div>
-        ) : receipt ? (
-          <div className="rounded-xl border border-emerald-200 bg-white p-7 text-center">
+        ) : allSubmitted && sentDrafts.length > 0 ? (
+          <div className="rounded-xl border border-emerald-200 bg-white p-6 sm:p-7 text-center">
             <CheckCircle2 className="mx-auto h-10 w-10 text-[#059669]" />
             <h1 className="mt-3 text-xl font-bold text-[#172554]">
-              Foto Kegiatan Berhasil Terkirim
+              {sentDrafts.length} Laporan Foto Berhasil Terkirim
             </h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-              Terima kasih telah mengirimkan laporan kehadiran. Foto Anda kini menunggu verifikasi
-              dari Pendamping Sosial PKH Kecamatan Baki.
+              Terima kasih telah mengirimkan bukti kehadiran. Seluruh foto di bawah ini kini
+              menunggu verifikasi dari Pendamping Sosial PKH Kecamatan Baki.
             </p>
-            <div className="mt-5 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-left text-xs text-slate-700 space-y-1">
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-500">Kode Laporan</span>
-                <span className="font-mono font-semibold">{receipt.id}</span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-500">Tahap</span>
-                <span className="font-semibold">{receipt.kodeTahap}</span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-500">Bulan Verifikasi</span>
-                <span className="font-semibold">{receipt.bulanVerifikasi}</span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-500">Tanggal Kirim</span>
-                <span className="tabular-nums">{receipt.tanggal}</span>
-              </div>
+
+            <div className="mt-5 space-y-2.5 text-left">
+              {sentDrafts.map((d) => {
+                const katColor =
+                  d.kategori === 'UMUM' ? null : KATEGORI_COLOR[d.kategori];
+                const label =
+                  d.kategori === 'UMUM'
+                    ? 'Umum / Kegiatan KPM'
+                    : KATEGORI_LABEL[d.kategori];
+                return (
+                  <div
+                    key={d.slotId}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`font-bold uppercase text-[11px] ${
+                          katColor ? katColor.text : 'text-slate-600'
+                        }`}
+                      >
+                        {label}
+                      </span>
+                      <span className="font-mono font-semibold text-[#059669]">
+                        {d.receipt?.id}
+                      </span>
+                    </div>
+                    {d.namaAnggota.trim() && (
+                      <p className="text-sm font-semibold text-slate-900">
+                        {d.namaAnggota}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap justify-between gap-2 text-slate-500">
+                      <span>{d.jenisKegiatan}</span>
+                      <span className="tabular-nums">
+                        {d.receipt?.bulanVerifikasi} · {d.receipt?.tanggal}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
+
             <div className="mt-6 flex flex-col gap-2.5">
+              {drafts.some((d) => !d.receipt) && (
+                <button
+                  type="button"
+                  onClick={() => setAllSubmitted(false)}
+                  className="w-full rounded-lg border border-[#1e3a8a] bg-blue-50 px-5 py-3 text-sm font-semibold text-[#1e3a8a] hover:bg-blue-100"
+                >
+                  Lanjut Kirim Anggota Lain di KK Ini
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleReset}
                 className="w-full rounded-lg bg-[#059669] px-5 py-3 text-sm font-semibold text-white hover:bg-[#047857]"
               >
-                Kirim Foto Lainnya
+                Lapor No. KK Lainnya
               </button>
               <button
                 type="button"
@@ -368,8 +510,8 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
                 Kirim Bukti Kehadiran Kegiatan
               </h1>
               <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-                Verifikasi No. KK Anda untuk menampilkan daftar anggota kesehatan sesuai database,
-                lalu unggah foto dari kamera atau galeri HP.{' '}
+                Verifikasi No. KK Anda untuk menampilkan seluruh anggota kesehatan sesuai
+                database. Setiap anggota memiliki slot foto tersendiri.{' '}
                 <strong>Jangan mengunggah foto KTP atau KK.</strong>
               </p>
             </div>
@@ -456,7 +598,7 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
                       }
                     }}
                     placeholder="16 digit angka No. KK"
-                    className="flex-1 min-h-[44px] rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-mono tabular-nums focus:border-[#1d4ed8] focus:outline-none focus:ring-2 focus:ring-blue-100"
+                    className="flex-1 min-w-0 min-h-[44px] rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-mono tabular-nums focus:border-[#1d4ed8] focus:outline-none focus:ring-2 focus:ring-blue-100"
                   />
                   <button
                     type="button"
@@ -503,261 +645,339 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
               )}
             </div>
 
-            {/* Step 2: Synced Member Selection + Activity Details */}
+            {/* Step 2: Dedicated Card + Photo Slot for EACH Synced Member */}
             {verifiedData && (
-              <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-                <div>
-                  <div className="flex items-center gap-2 mb-2">
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-2">
                     <Users className="h-4 w-4 text-[#1e3a8a]" />
-                    <label className="text-sm font-semibold text-slate-800">
-                      Pilih Anggota yang Hadir
-                    </label>
+                    <h2 className="text-sm font-bold text-[#172554]">
+                      Daftar Anggota &amp; Upload Foto
+                    </h2>
                   </div>
-
-                  {verifiedData.members.length === 0 ? (
-                    <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-2.5">
-                      Belum ada daftar anggota yang tersinkron di database untuk No. KK ini. Anda
-                      tetap dapat melapor pada pilihan Umum di bawah.
-                    </p>
-                  ) : null}
-
-                  <div className="space-y-2">
-                    {verifiedData.members.map((member) => {
-                      const active = selectedAnggotaId === member.id;
-                      const c = KATEGORI_COLOR[member.kategori];
-                      return (
-                        <button
-                          key={member.id}
-                          type="button"
-                          onClick={() => handleSelectMember(member)}
-                          className={`w-full text-left flex items-center justify-between gap-3 rounded-xl border px-3.5 py-3 min-h-[48px] transition-colors ${
-                            active
-                              ? 'border-[#1e3a8a] bg-blue-50/60 ring-1 ring-blue-200'
-                              : 'border-slate-200 bg-white hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <span className={`block text-[11px] font-bold uppercase ${c.text}`}>
-                              {KATEGORI_LABEL[member.kategori]}
-                            </span>
-                            <span className="block text-sm font-semibold text-slate-900 truncate">
-                              {member.namaAnggota || '(Nama belum dilengkapi pendamping)'}
-                            </span>
-                          </div>
-                          <span
-                            className={`h-5 w-5 shrink-0 rounded-full border-2 flex items-center justify-center ${
-                              active ? 'border-[#1e3a8a] bg-[#1e3a8a]' : 'border-slate-300'
-                            }`}
-                          >
-                            {active && <span className="h-2 w-2 rounded-full bg-white" />}
-                          </span>
-                        </button>
-                      );
-                    })}
-
-                    <button
-                      type="button"
-                      onClick={() => handleSelectMember('UMUM')}
-                      className={`w-full text-left flex items-center justify-between gap-3 rounded-xl border px-3.5 py-3 min-h-[48px] transition-colors ${
-                        selectedAnggotaId === 'UMUM'
-                          ? 'border-[#1e3a8a] bg-blue-50/60 ring-1 ring-blue-200'
-                          : 'border-slate-200 bg-white hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <span className="block text-[11px] font-bold uppercase text-slate-500">
-                          Umum / Kegiatan KPM
-                        </span>
-                        <span className="block text-sm font-medium text-slate-800">
-                          Kegiatan positif atau lainnya
-                        </span>
-                      </div>
-                      <span
-                        className={`h-5 w-5 shrink-0 rounded-full border-2 flex items-center justify-center ${
-                          selectedAnggotaId === 'UMUM'
-                            ? 'border-[#1e3a8a] bg-[#1e3a8a]'
-                            : 'border-slate-300'
-                        }`}
-                      >
-                        {selectedAnggotaId === 'UMUM' && (
-                          <span className="h-2 w-2 rounded-full bg-white" />
-                        )}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                {showManualNameInput && (
-                  <div>
-                    <label
-                      htmlFor="lapor-nama"
-                      className="block text-sm font-semibold text-slate-800 mb-1.5"
-                    >
-                      Nama Anggota yang Hadir (opsional)
-                    </label>
-                    <input
-                      id="lapor-nama"
-                      type="text"
-                      value={namaAnggota}
-                      onChange={(e) => setNamaAnggota(e.target.value)}
-                      placeholder="Contoh: nama balita / lansia / ibu hamil"
-                      className="w-full min-h-[44px] rounded-lg border border-slate-300 px-3 py-2.5 text-sm focus:border-[#1d4ed8] focus:outline-none focus:ring-2 focus:ring-blue-100"
-                    />
-                  </div>
-                )}
-
-                <div>
-                  <label
-                    htmlFor="lapor-jenis"
-                    className="block text-sm font-semibold text-slate-800 mb-1.5"
-                  >
-                    Jenis Kegiatan
-                  </label>
-                  <select
-                    id="lapor-jenis"
-                    value={jenisKegiatan}
-                    onChange={(e) => setJenisKegiatan(e.target.value as JenisKegiatan)}
-                    className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-[#1d4ed8] focus:outline-none focus:ring-2 focus:ring-blue-100"
-                  >
-                    <option value="Posyandu">Posyandu</option>
-                    <option value="Pemeriksaan Faskes">Pemeriksaan Faskes</option>
-                    <option value="Kegiatan Positif">Kegiatan Positif</option>
-                    <option value="Lainnya">Lainnya</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="lapor-catatan"
-                    className="block text-sm font-semibold text-slate-800 mb-1.5"
-                  >
-                    Catatan Singkat (opsional)
-                  </label>
-                  <textarea
-                    id="lapor-catatan"
-                    rows={2}
-                    maxLength={500}
-                    value={catatan}
-                    onChange={(e) => setCatatan(e.target.value)}
-                    placeholder="Contoh: Penimbangan balita di Posyandu Melati"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm focus:border-[#1d4ed8] focus:outline-none focus:ring-2 focus:ring-blue-100"
-                  />
-                </div>
-              </div>
-            )}
-
-            {/* Step 3: Photo Upload (Separate Camera & Gallery Inputs!) */}
-            <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-              <div>
-                <label className="block text-sm font-semibold text-slate-800">
-                  Foto Kegiatan
-                </label>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Pilih ambil langsung dari kamera atau ambil dari galeri HP (otomatis dikompres
-                  maks. 500 KB).
-                </p>
-              </div>
-
-              {/* Camera input (with capture) */}
-              <input
-                ref={cameraInputRef}
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={handleFileChange}
-                className="sr-only"
-                id="lapor-foto-camera"
-              />
-              {/* Gallery input (NO capture attribute so Android/iOS opens gallery!) */}
-              <input
-                ref={galleryInputRef}
-                type="file"
-                accept="image/*"
-                onChange={handleFileChange}
-                className="sr-only"
-                id="lapor-foto-gallery"
-              />
-
-              {fotoDataUrl ? (
-                <div className="space-y-2.5">
-                  <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-100">
-                    <img
-                      src={fotoDataUrl}
-                      alt="Pratinjau foto kegiatan"
-                      className="w-full max-h-72 object-contain"
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                    <span className="truncate">
-                      {fotoFileName}
-                      {fotoSizeBytes > 0 && (
-                        <span className="ml-1.5 font-semibold text-[#059669] tabular-nums">
-                          ({Math.max(1, Math.round(fotoSizeBytes / 1024))} KB)
-                        </span>
-                      )}
-                    </span>
-                    <div className="flex items-center gap-3 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => cameraInputRef.current?.click()}
-                        className="font-semibold text-[#1d4ed8] hover:underline"
-                      >
-                        Foto Ulang
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => galleryInputRef.current?.click()}
-                        className="font-semibold text-[#059669] hover:underline"
-                      >
-                        Pilih Galeri
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : isCompressing ? (
-                <div className="w-full flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-slate-300 bg-slate-50 px-4 py-8 text-center">
-                  <RefreshCw className="h-6 w-6 animate-spin text-[#1e3a8a]" />
-                  <span className="text-sm font-semibold text-slate-800">
-                    Mengompres foto (maks. 500 KB)...
+                  <span className="text-xs font-medium text-slate-500 tabular-nums">
+                    {readyToSendDrafts.length + sentDrafts.length}/{drafts.length} siap/terkirim
                   </span>
                 </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+
+                {verifiedData.members.length === 0 && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5">
+                    Belum ada daftar anggota yang tersinkron di database untuk No. KK ini. Anda
+                    tetap dapat melapor pada kartu Umum di bawah.
+                  </p>
+                )}
+
+                {verifiedData.members.length > 0 && (
+                  <p className="text-xs text-slate-600 px-1">
+                    Lampirkan foto untuk anggota yang hadir — bisa sekaligus semua anggota dalam 1
+                    KK, atau hanya anggota yang sudah berkegiatan hari ini.
+                  </p>
+                )}
+
+                {drafts.map((draft, idx) => {
+                  const isUmum = draft.kategori === 'UMUM';
+                  const katColor =
+                    draft.kategori === 'UMUM' ? null : KATEGORI_COLOR[draft.kategori];
+                  const katLabel =
+                    draft.kategori === 'UMUM'
+                      ? 'Umum / Kegiatan KPM'
+                      : KATEGORI_LABEL[draft.kategori];
+                  const sent = Boolean(draft.receipt);
+
+                  return (
+                    <div
+                      key={draft.slotId}
+                      className={`rounded-xl border bg-white p-5 space-y-4 transition-colors ${
+                        sent
+                          ? 'border-emerald-300 bg-emerald-50/20'
+                          : draft.error
+                            ? 'border-red-300'
+                            : draft.fotoDataUrl
+                              ? 'border-blue-300'
+                              : 'border-slate-200'
+                      }`}
+                    >
+                      {/* Card Header */}
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-semibold text-slate-400 tabular-nums">
+                              #{idx + 1}
+                            </span>
+                            <span
+                              className={`text-[11px] font-bold uppercase ${
+                                katColor ? katColor.text : 'text-slate-600'
+                              }`}
+                            >
+                              {katLabel}
+                            </span>
+                            {sent && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#059669]">
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                Terkirim ({draft.receipt?.id})
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="mt-1 text-base font-bold text-slate-900 break-words">
+                            {draft.dbHasName
+                              ? draft.namaAnggota
+                              : isUmum
+                                ? 'Kegiatan Umum / Lainnya'
+                                : '(Nama belum dilengkapi pendamping)'}
+                          </h3>
+                        </div>
+
+                        {isUmum && verifiedData.members.length > 0 && !sent && (
+                          <button
+                            type="button"
+                            onClick={handleRemoveUmumSlot}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-700 shrink-0"
+                            aria-label="Hapus kartu umum"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Hapus
+                          </button>
+                        )}
+                      </div>
+
+                      {draft.error && (
+                        <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                          {draft.error}
+                        </div>
+                      )}
+
+                      {!sent && (
+                        <>
+                          {/* Optional manual name input if DB has no name yet */}
+                          {(!draft.dbHasName || isUmum) && (
+                            <div>
+                              <label
+                                htmlFor={`lapor-nama-${draft.slotId}`}
+                                className="block text-xs font-semibold text-slate-700 mb-1"
+                              >
+                                Nama Anggota yang Hadir (opsional)
+                              </label>
+                              <input
+                                id={`lapor-nama-${draft.slotId}`}
+                                type="text"
+                                value={draft.namaAnggota}
+                                onChange={(e) =>
+                                  updateDraft(draft.slotId, {
+                                    namaAnggota: e.target.value,
+                                  })
+                                }
+                                placeholder="Contoh: nama balita / lansia / ibu hamil"
+                                className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-[#1d4ed8] focus:outline-none focus:ring-2 focus:ring-blue-100"
+                              />
+                            </div>
+                          )}
+
+                          {/* Jenis Kegiatan & Catatan */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label
+                                htmlFor={`lapor-jenis-${draft.slotId}`}
+                                className="block text-xs font-semibold text-slate-700 mb-1"
+                              >
+                                Jenis Kegiatan
+                              </label>
+                              <select
+                                id={`lapor-jenis-${draft.slotId}`}
+                                value={draft.jenisKegiatan}
+                                onChange={(e) =>
+                                  updateDraft(draft.slotId, {
+                                    jenisKegiatan: e.target.value as JenisKegiatan,
+                                  })
+                                }
+                                className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-[#1d4ed8] focus:outline-none focus:ring-2 focus:ring-blue-100"
+                              >
+                                <option value="Posyandu">Posyandu</option>
+                                <option value="Pemeriksaan Faskes">
+                                  Pemeriksaan Faskes
+                                </option>
+                                <option value="Kegiatan Positif">
+                                  Kegiatan Positif
+                                </option>
+                                <option value="Lainnya">Lainnya</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label
+                                htmlFor={`lapor-catatan-${draft.slotId}`}
+                                className="block text-xs font-semibold text-slate-700 mb-1"
+                              >
+                                Catatan Singkat (opsional)
+                              </label>
+                              <input
+                                id={`lapor-catatan-${draft.slotId}`}
+                                type="text"
+                                maxLength={500}
+                                value={draft.catatan}
+                                onChange={(e) =>
+                                  updateDraft(draft.slotId, {
+                                    catatan: e.target.value,
+                                  })
+                                }
+                                placeholder="Contoh: Penimbangan balita"
+                                className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-[#1d4ed8] focus:outline-none focus:ring-2 focus:ring-blue-100"
+                              />
+                            </div>
+                          </div>
+
+                          {/* Independent Camera & Gallery Inputs for THIS Member */}
+                          <div className="pt-1 space-y-2.5">
+                            <span className="block text-xs font-semibold text-slate-700">
+                              Foto Kegiatan ({isUmum ? 'Umum' : `Anggota #${idx + 1}`})
+                              <span className="ml-1 font-normal text-slate-400">
+                                · maks. 500 KB
+                              </span>
+                            </span>
+
+                            <input
+                              ref={(el) => {
+                                cameraInputRefs.current[draft.slotId] = el;
+                              }}
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              onChange={(e) => void handleFileChange(draft.slotId, e)}
+                              className="sr-only"
+                              id={`lapor-camera-${draft.slotId}`}
+                            />
+                            <input
+                              ref={(el) => {
+                                galleryInputRefs.current[draft.slotId] = el;
+                              }}
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) => void handleFileChange(draft.slotId, e)}
+                              className="sr-only"
+                              id={`lapor-gallery-${draft.slotId}`}
+                            />
+
+                            {draft.fotoDataUrl ? (
+                              <div className="space-y-2">
+                                <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-100">
+                                  <img
+                                    src={draft.fotoDataUrl}
+                                    alt={`Pratinjau foto ${draft.namaAnggota || katLabel}`}
+                                    className="w-full max-h-64 object-contain"
+                                  />
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                                  <span className="truncate max-w-[60%]">
+                                    {draft.fotoFileName}
+                                    {draft.fotoSizeBytes > 0 && (
+                                      <span className="ml-1.5 font-semibold text-[#059669] tabular-nums">
+                                        ({Math.max(1, Math.round(draft.fotoSizeBytes / 1024))} KB)
+                                      </span>
+                                    )}
+                                  </span>
+                                  <div className="flex items-center gap-3 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        cameraInputRefs.current[draft.slotId]?.click()
+                                      }
+                                      className="font-semibold text-[#1d4ed8] hover:underline"
+                                    >
+                                      Kamera
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        galleryInputRefs.current[draft.slotId]?.click()
+                                      }
+                                      className="font-semibold text-[#059669] hover:underline"
+                                    >
+                                      Galeri
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleClearPhoto(draft.slotId)}
+                                      className="font-semibold text-red-600 hover:underline"
+                                    >
+                                      Hapus
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : draft.isCompressing ? (
+                              <div className="w-full flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-center">
+                                <RefreshCw className="h-5 w-5 animate-spin text-[#1e3a8a]" />
+                                <span className="text-xs font-semibold text-slate-800">
+                                  Mengompres foto (maks. 500 KB)...
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="grid grid-cols-2 gap-2.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    cameraInputRefs.current[draft.slotId]?.click()
+                                  }
+                                  className="min-h-[78px] flex flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-blue-300 bg-blue-50/40 px-3 py-3 text-center hover:border-[#1d4ed8] hover:bg-blue-50 transition-colors"
+                                >
+                                  <Camera className="h-5 w-5 text-[#1e3a8a]" />
+                                  <span className="text-xs font-semibold text-[#172554]">
+                                    Ambil dari Kamera
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    galleryInputRefs.current[draft.slotId]?.click()
+                                  }
+                                  className="min-h-[78px] flex flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-emerald-300 bg-emerald-50/40 px-3 py-3 text-center hover:border-[#059669] hover:bg-emerald-50 transition-colors"
+                                >
+                                  <ImageIcon className="h-5 w-5 text-[#059669]" />
+                                  <span className="text-xs font-semibold text-[#172554]">
+                                    Pilih dari Galeri HP
+                                  </span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {!hasUmumSlot && (
                   <button
                     type="button"
-                    onClick={() => cameraInputRef.current?.click()}
-                    className="min-h-[88px] flex flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-blue-300 bg-blue-50/40 px-4 py-4 text-center hover:border-[#1d4ed8] hover:bg-blue-50 transition-colors"
+                    onClick={handleAddUmumSlot}
+                    className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-600 hover:border-[#1e3a8a] hover:text-[#1e3a8a] transition-colors"
                   >
-                    <Camera className="h-6 w-6 text-[#1e3a8a]" />
-                    <span className="text-sm font-semibold text-[#172554]">
-                      Ambil dari Kamera
-                    </span>
-                    <span className="text-[11px] text-slate-500">Buka kamera langsung</span>
+                    <Plus className="h-4 w-4" />
+                    Tambah Foto Umum / Kegiatan KPM (opsional)
                   </button>
+                )}
 
-                  <button
-                    type="button"
-                    onClick={() => galleryInputRef.current?.click()}
-                    className="min-h-[88px] flex flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-emerald-300 bg-emerald-50/40 px-4 py-4 text-center hover:border-[#059669] hover:bg-emerald-50 transition-colors"
-                  >
-                    <ImageIcon className="h-6 w-6 text-[#059669]" />
-                    <span className="text-sm font-semibold text-[#172554]">
-                      Pilih dari Galeri HP
-                    </span>
-                    <span className="text-[11px] text-slate-500">Foto yang sudah tersimpan</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <button
-              type="submit"
-              disabled={isSubmitting || isCompressing || !verifiedData}
-              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-lg bg-[#059669] px-6 py-3 text-sm font-semibold text-white hover:bg-[#047857] disabled:bg-slate-300 transition-colors"
-            >
-              <Upload className="h-4 w-4" />
-              {isSubmitting ? 'Mengirim ke Server...' : 'Kirim Laporan Foto'}
-            </button>
+                <button
+                  type="submit"
+                  disabled={
+                    isSubmitting ||
+                    anyCompressing ||
+                    readyToSendDrafts.length === 0
+                  }
+                  className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-lg bg-[#059669] px-6 py-3 text-sm font-semibold text-white hover:bg-[#047857] disabled:bg-slate-300 transition-colors"
+                >
+                  {isSubmitting ? (
+                    <RefreshCw className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Upload className="h-4 w-4" />
+                  )}
+                  {isSubmitting && sendProgress
+                    ? `Mengirim foto ${sendProgress.current}/${sendProgress.total} (${sendProgress.label})...`
+                    : readyToSendDrafts.length > 0
+                      ? `Kirim Laporan Foto (${readyToSendDrafts.length} Foto)`
+                      : 'Lampirkan Minimal 1 Foto untuk Mengirim'}
+                </button>
+              </div>
+            )}
           </form>
         )}
       </main>

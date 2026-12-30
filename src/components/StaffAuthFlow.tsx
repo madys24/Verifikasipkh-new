@@ -19,6 +19,8 @@ import type {
 } from '../types';
 
 interface StaffAuthFlowProps {
+  serviceAccountMode?: boolean;
+  onServiceAccountDetected?: (enabled: boolean) => void;
   googleEmail: string | null;
   workspaceToken: string | null;
   isConnectingGoogle: boolean;
@@ -37,6 +39,8 @@ interface StaffAuthFlowProps {
 }
 
 export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
+  serviceAccountMode = false,
+  onServiceAccountDetected,
   googleEmail,
   workspaceToken,
   isConnectingGoogle,
@@ -56,8 +60,13 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [isAutoChecking, setIsAutoChecking] = useState(false);
   const [skipAutoConnect, setSkipAutoConnect] = useState(false);
+  const [saActive, setSaActive] = useState(serviceAccountMode);
+  const [saChecked, setSaChecked] = useState(false);
+  const [saFailed, setSaFailed] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const hasWorkspace = Boolean(workspaceToken || (saActive && !saFailed));
 
   const LAST_SHEET_KEY = 'pkh_baki_last_spreadsheet_id';
   const isValidSheetId = (val: string | null | undefined): val is string =>
@@ -121,8 +130,9 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
   }, [workspaceToken, selectedSpreadsheetId, onUnauthorizedWorkspace]);
 
   const checkSpreadsheetStatus = useCallback(
-    async (spreadsheetId: string, isAuto = false) => {
-      if (!workspaceToken || !spreadsheetId.trim()) return;
+    async (spreadsheetId: string, isAuto = false, useServerCreds = false) => {
+      if (!useServerCreds && !workspaceToken) return;
+      if (!spreadsheetId.trim()) return;
       if (isAuto) setIsAutoChecking(true);
       else setBusyAction('check');
       setLocalError(null);
@@ -130,15 +140,27 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
       try {
         const status = await apiRequest<WorkspaceStatusResponse>('/api/workspace/status', {
           method: 'POST',
-          workspaceToken,
+          workspaceToken: useServerCreds ? undefined : workspaceToken || undefined,
           body: JSON.stringify({ spreadsheetId: spreadsheetId.trim() }),
         });
         setWsStatus(status);
         setSelectedSpreadsheetId(status.spreadsheetId);
         saveLastSpreadsheetId(status.spreadsheetId);
+        if (useServerCreds) {
+          setSaFailed(false);
+        }
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
+        if (!useServerCreds && err instanceof ApiError && err.status === 401) {
           onUnauthorizedWorkspace();
+          return;
+        }
+        if (useServerCreds) {
+          setSaFailed(true);
+          setLocalError(
+            err instanceof Error
+              ? err.message
+              : 'Service Account server gagal mengakses Google Spreadsheet. Pastikan email Service Account sudah di-Share sebagai Editor.'
+          );
           return;
         }
         if (isAuto) {
@@ -164,12 +186,49 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
     ]
   );
 
+  // Check if backend already has Google Service Account configured for 24/7 password-only login
+  useEffect(() => {
+    if (workspaceToken || wsStatus || saChecked) return;
+    let cancelled = false;
+    const probeServerConfig = async () => {
+      setIsAutoChecking(true);
+      try {
+        const cfg = await apiRequest<{
+          defaultSpreadsheetId: string | null;
+          serviceAccountMode?: boolean;
+        }>('/api/workspace/config');
+        if (cancelled) return;
+        if (cfg.serviceAccountMode && isValidSheetId(cfg.defaultSpreadsheetId)) {
+          setSaActive(true);
+          onServiceAccountDetected?.(true);
+          setSaChecked(true);
+          await checkSpreadsheetStatus(cfg.defaultSpreadsheetId.trim(), true, true);
+          return;
+        }
+        setSaActive(false);
+        onServiceAccountDetected?.(false);
+      } catch {
+        // Fallback silently to standard Google Sign-In
+      } finally {
+        if (!cancelled) {
+          setSaChecked(true);
+          setIsAutoChecking(false);
+        }
+      }
+    };
+    void probeServerConfig();
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceToken, wsStatus, saChecked, onServiceAccountDetected, checkSpreadsheetStatus]);
+
   useEffect(() => {
     if (!workspaceToken) {
-      setWsStatus(null);
-      setSpreadsheets([]);
-      setSkipAutoConnect(false);
-      setIsAutoChecking(false);
+      if (!saActive) {
+        setWsStatus(null);
+        setSpreadsheets([]);
+        setSkipAutoConnect(false);
+      }
       return;
     }
     if (wsStatus || skipAutoConnect) return;
@@ -209,7 +268,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [workspaceToken, wsStatus, skipAutoConnect, checkSpreadsheetStatus, loadSpreadsheets]);
+  }, [workspaceToken, saActive, wsStatus, skipAutoConnect, checkSpreadsheetStatus, loadSpreadsheets]);
 
   const handleInitSpreadsheet = (existingId?: string, forceNew?: boolean) => {
     if (!workspaceToken) return;
@@ -263,7 +322,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
 
   const handleSetupAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!workspaceToken || !wsStatus) return;
+    if (!hasWorkspace || !wsStatus) return;
     if (setupPassword !== setupPasswordConfirm) {
       setLocalError('Konfirmasi password tidak cocok.');
       return;
@@ -275,7 +334,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
         '/api/auth/setup-admin',
         {
           method: 'POST',
-          workspaceToken,
+          workspaceToken: workspaceToken || undefined,
           body: JSON.stringify({
             spreadsheetId: wsStatus.spreadsheetId,
             username: setupUsername,
@@ -286,7 +345,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
       );
       onLoginSuccess(wsStatus.spreadsheetId, wsStatus, res.sessionToken, res.user);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+      if (workspaceToken && err instanceof ApiError && err.status === 401) {
         onUnauthorizedWorkspace();
         return;
       }
@@ -298,7 +357,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!workspaceToken || !wsStatus) return;
+    if (!hasWorkspace || !wsStatus) return;
     setBusyAction('login');
     setLocalError(null);
     try {
@@ -306,7 +365,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
         '/api/auth/login',
         {
           method: 'POST',
-          workspaceToken,
+          workspaceToken: workspaceToken || undefined,
           body: JSON.stringify({
             spreadsheetId: wsStatus.spreadsheetId,
             username: loginUsername,
@@ -316,7 +375,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
       );
       onLoginSuccess(wsStatus.spreadsheetId, wsStatus, res.sessionToken, res.user);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401 && err.message.includes('Google')) {
+      if (workspaceToken && err instanceof ApiError && err.status === 401 && err.message.includes('Google')) {
         onUnauthorizedWorkspace();
         return;
       }
@@ -368,8 +427,23 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
           </div>
         )}
 
-        {/* Step 1: Connect Google Sheets & Drive */}
-        {!workspaceToken && (
+        {/* Auto-connecting to Service Account or remembered/default Google Spreadsheet */}
+        {!wsStatus && isAutoChecking && (
+          <div className="rounded-xl border border-slate-200 bg-white p-8 sm:p-10 text-center">
+            <RefreshCw className="mx-auto h-7 w-7 animate-spin text-[#1e3a8a]" />
+            <h2 className="mt-4 text-lg font-bold text-[#172554]">
+              Membuka Database PKH...
+            </h2>
+            <p className="mt-1.5 text-sm text-slate-500">
+              {saActive
+                ? 'Menghubungkan otomatis ke database melalui server.'
+                : `Menghubungkan ke spreadsheet terakhir yang digunakan (${googleEmail || 'akun Google'}).`}
+            </p>
+          </div>
+        )}
+
+        {/* Step 1: Connect Google Sheets & Drive (hidden while auto-checking or when Service Account is ready) */}
+        {!workspaceToken && !isAutoChecking && (!saActive || saFailed) && (
           <div className="rounded-xl border border-slate-200 bg-white p-5 sm:p-8">
             <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-blue-50 text-[#1e3a8a]">
               <Database className="h-5 w-5" />
@@ -378,9 +452,9 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
               Hubungkan Google Sheets &amp; Drive
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-slate-600">
-              Aplikasi ini menyimpan seluruh tabel verifikasi di Google Spreadsheet milik Anda dan
-              mengarsipkan formulir serta foto kegiatan KPM ke Google Drive. Masuk dengan akun
-              Google untuk mengakses atau membuat database PKH Kecamatan Baki.
+              {saFailed
+                ? 'Koneksi otomatis server belum berhasil mengakses spreadsheet. Anda tetap dapat masuk menggunakan akun Google manual di bawah ini.'
+                : 'Aplikasi ini menyimpan seluruh tabel verifikasi di Google Spreadsheet milik Anda dan mengarsipkan formulir serta foto kegiatan KPM ke Google Drive. Masuk dengan akun Google untuk mengakses atau membuat database PKH Kecamatan Baki.'}
             </p>
             <div className="mt-4 pt-4 border-t border-slate-100 text-xs text-slate-500 space-y-1">
               <p>Akses yang digunakan:</p>
@@ -394,19 +468,6 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
                 label={isConnectingGoogle ? 'Menghubungkan akun Google...' : 'Sign in with Google'}
               />
             </div>
-          </div>
-        )}
-
-        {/* Auto-connecting to remembered/default Google Spreadsheet */}
-        {workspaceToken && !wsStatus && isAutoChecking && (
-          <div className="rounded-xl border border-slate-200 bg-white p-10 text-center">
-            <RefreshCw className="mx-auto h-7 w-7 animate-spin text-[#1e3a8a]" />
-            <h2 className="mt-4 text-lg font-bold text-[#172554]">
-              Membuka Database PKH Tersimpan...
-            </h2>
-            <p className="mt-1.5 text-sm text-slate-500">
-              Menghubungkan ke spreadsheet terakhir yang digunakan ({googleEmail}).
-            </p>
           </div>
         )}
 
@@ -514,7 +575,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
         )}
 
         {/* Step 2b: Missing sheets repair */}
-        {workspaceToken && wsStatus && !wsStatus.hasAllSheets && (
+        {hasWorkspace && wsStatus && !wsStatus.hasAllSheets && (
           <div className="rounded-xl border border-amber-200 bg-white p-5 sm:p-8">
             <h1 className="text-xl font-bold text-[#172554]">
               Struktur Sheet Belum Lengkap
@@ -545,7 +606,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
         )}
 
         {/* Step 3a: First-Run Admin Setup */}
-        {workspaceToken && wsStatus && wsStatus.hasAllSheets && wsStatus.needsAdminSetup && (
+        {hasWorkspace && wsStatus && wsStatus.hasAllSheets && wsStatus.needsAdminSetup && (
           <form
             onSubmit={handleSetupAdmin}
             className="rounded-xl border border-slate-200 bg-white p-5 sm:p-8 space-y-5"
@@ -565,17 +626,19 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
                   pengguna lainnya.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSkipAutoConnect(true);
-                  setWsStatus(null);
-                  void loadSpreadsheets();
-                }}
-                className="text-xs font-medium text-slate-500 hover:text-[#1e3a8a] whitespace-nowrap shrink-0"
-              >
-                Ganti Sheet
-              </button>
+              {workspaceToken && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSkipAutoConnect(true);
+                    setWsStatus(null);
+                    void loadSpreadsheets();
+                  }}
+                  className="text-xs font-medium text-slate-500 hover:text-[#1e3a8a] whitespace-nowrap shrink-0"
+                >
+                  Ganti Sheet
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -649,7 +712,7 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
         )}
 
         {/* Step 3b: Standard Username + Password Login */}
-        {workspaceToken && wsStatus && wsStatus.hasAllSheets && !wsStatus.needsAdminSetup && (
+        {hasWorkspace && wsStatus && wsStatus.hasAllSheets && !wsStatus.needsAdminSetup && (
           <form
             onSubmit={handleLogin}
             className="rounded-xl border border-slate-200 bg-white p-5 sm:p-8 space-y-5"
@@ -668,18 +731,25 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
                     Tahap aktif: {wsStatus.tahapAktif.NamaTahap} ({wsStatus.tahapAktif.PeriodeLabel})
                   </p>
                 )}
+                {saActive && !workspaceToken && (
+                  <p className="mt-1 text-xs font-medium text-[#059669]">
+                    Terhubung otomatis ke database server — cukup masukkan username &amp; password.
+                  </p>
+                )}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSkipAutoConnect(true);
-                  setWsStatus(null);
-                  void loadSpreadsheets();
-                }}
-                className="text-xs font-medium text-slate-500 hover:text-[#1e3a8a] whitespace-nowrap shrink-0"
-              >
-                Ganti Sheet
-              </button>
+              {workspaceToken && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSkipAutoConnect(true);
+                    setWsStatus(null);
+                    void loadSpreadsheets();
+                  }}
+                  className="text-xs font-medium text-slate-500 hover:text-[#1e3a8a] whitespace-nowrap shrink-0"
+                >
+                  Ganti Sheet
+                </button>
+              )}
             </div>
 
             <div>

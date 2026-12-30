@@ -75,6 +75,7 @@ export default function App() {
   const [portalServerError, setPortalServerError] = useState<string | null>(null);
 
   // Google Workspace Auth state (in memory only)
+  const [serviceAccountMode, setServiceAccountMode] = useState(false);
   const [workspaceToken, setWorkspaceToken] = useState<string | null>(null);
   const [googleEmail, setGoogleEmail] = useState<string | null>(null);
   const [isConnectingGoogle, setIsConnectingGoogle] = useState(false);
@@ -149,6 +150,17 @@ export default function App() {
 
   useEffect(() => {
     void loadPublicStatus();
+    apiRequest<{ defaultSpreadsheetId: string | null; serviceAccountMode?: boolean }>(
+      '/api/workspace/config'
+    )
+      .then((cfg) => {
+        if (cfg.serviceAccountMode) {
+          setServiceAccountMode(true);
+        }
+      })
+      .catch(() => {
+        // Ignore config check error; fallback to manual Google Sign-In
+      });
   }, [loadPublicStatus]);
 
   useEffect(() => {
@@ -220,14 +232,14 @@ export default function App() {
     async (kodeTahapOverride?: string, wsToken?: string, sessToken?: string) => {
       const wt = wsToken || workspaceToken;
       const st = sessToken || sessionToken;
-      if (!wt || !st) return;
+      if ((!wt && !serviceAccountMode) || !st) return;
 
       setIsLoadingData(true);
       try {
         const targetKode = kodeTahapOverride !== undefined ? kodeTahapOverride : selectedKodeTahap;
         const query = targetKode ? `?kodeTahap=${encodeURIComponent(targetKode)}` : '';
         const data = await apiRequest<BootstrapPayload>(`/api/data/bootstrap${query}`, {
-          workspaceToken: wt,
+          workspaceToken: wt || undefined,
           sessionToken: st,
         });
         setTahapList(data.tahapList || []);
@@ -253,7 +265,7 @@ export default function App() {
         setIsLoadingData(false);
       }
     },
-    [workspaceToken, sessionToken, selectedKodeTahap, loadPublicStatus, showToast]
+    [workspaceToken, serviceAccountMode, sessionToken, selectedKodeTahap, loadPublicStatus, showToast]
   );
 
   const handleLoginSuccess = (
@@ -339,6 +351,8 @@ export default function App() {
 
       {screen === 'auth' && (
         <StaffAuthFlow
+          serviceAccountMode={serviceAccountMode}
+          onServiceAccountDetected={(enabled) => setServiceAccountMode(enabled)}
           googleEmail={googleEmail}
           workspaceToken={workspaceToken}
           isConnectingGoogle={isConnectingGoogle}
@@ -349,15 +363,17 @@ export default function App() {
           onLoginSuccess={handleLoginSuccess}
           onRequestConfirm={requestConfirm}
           onUnauthorizedWorkspace={() => {
-            setWorkspaceToken(null);
-            setGoogleAuthError(
-              'Token koneksi Google berakhir. Silakan hubungkan kembali dengan Sign in with Google.'
-            );
+            if (!serviceAccountMode) {
+              setWorkspaceToken(null);
+              setGoogleAuthError(
+                'Token koneksi Google berakhir. Silakan hubungkan kembali dengan Sign in with Google.'
+              );
+            }
           }}
         />
       )}
 
-      {screen === 'app' && currentUser && workspaceToken && sessionToken && (
+      {screen === 'app' && currentUser && (workspaceToken || serviceAccountMode) && sessionToken && (
         <div className="min-h-screen flex bg-[#f8fafc]">
           {/* Mobile backdrop */}
           {mobileMenuOpen && (
@@ -525,7 +541,7 @@ export default function App() {
                       pendampingList={pendampingList}
                       rekonList={rekonList}
                       anggotaList={anggotaList}
-                      workspaceToken={workspaceToken}
+                      workspaceToken={workspaceToken || ''}
                       sessionToken={sessionToken}
                       onRefresh={() => loadBootstrapData()}
                       onRequestConfirm={requestConfirm}
@@ -539,7 +555,7 @@ export default function App() {
                       rekonList={rekonList}
                       anggotaList={anggotaList}
                       logList={logList}
-                      workspaceToken={workspaceToken}
+                      workspaceToken={workspaceToken || ''}
                       sessionToken={sessionToken}
                       onRefresh={() => loadBootstrapData()}
                       onRequestConfirm={requestConfirm}
@@ -551,7 +567,7 @@ export default function App() {
                       currentUser={currentUser}
                       selectedTahap={selectedTahap}
                       fotoList={fotoList}
-                      workspaceToken={workspaceToken}
+                      workspaceToken={workspaceToken || ''}
                       sessionToken={sessionToken}
                       onRefresh={() => loadBootstrapData()}
                       onRequestConfirm={requestConfirm}
@@ -561,7 +577,7 @@ export default function App() {
                   {activeMenu === 'tahap' && isAdmin && (
                     <TahapSettingsView
                       tahapList={tahapList}
-                      workspaceToken={workspaceToken}
+                      workspaceToken={workspaceToken || ''}
                       sessionToken={sessionToken}
                       onRefresh={() => loadBootstrapData()}
                       onRequestConfirm={requestConfirm}
@@ -572,7 +588,7 @@ export default function App() {
                     <PenggunaPendampingView
                       penggunaList={penggunaList}
                       pendampingList={pendampingList}
-                      workspaceToken={workspaceToken}
+                      workspaceToken={workspaceToken || ''}
                       sessionToken={sessionToken}
                       onRefresh={() => loadBootstrapData()}
                       onRequestConfirm={requestConfirm}

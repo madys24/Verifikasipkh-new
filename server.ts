@@ -177,6 +177,157 @@ const sessions = new Map<string, SessionData>();
 let publicBridge: PublicBridge | null = null;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
+interface ServiceAccountCreds {
+  clientEmail: string;
+  privateKey: string;
+}
+
+const SERVICE_ACCOUNT_SCOPES = [
+  'https://www.googleapis.com/auth/spreadsheets',
+  'https://www.googleapis.com/auth/drive',
+].join(' ');
+
+let saTokenCache: { token: string; expiresAt: number } | null = null;
+let saTokenPromise: Promise<string> | null = null;
+
+function isValidGoogleResourceId(raw: string | undefined | null): raw is string {
+  return Boolean(raw && /^[a-zA-Z0-9_-]{10,120}$/.test(raw.trim()));
+}
+
+function getDefaultSpreadsheetId(): string | null {
+  const raw = String(process.env.DEFAULT_SPREADSHEET_ID || '').trim();
+  return isValidGoogleResourceId(raw) ? raw : null;
+}
+
+function getConfiguredDriveFolderId(envName: string): string | null {
+  const raw = String(process.env[envName] || '').trim();
+  return isValidGoogleResourceId(raw) ? raw : null;
+}
+
+function loadServiceAccountCreds(): ServiceAccountCreds | null {
+  const rawJson = String(process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const decoded = rawJson.startsWith('{')
+        ? rawJson
+        : Buffer.from(rawJson, 'base64').toString('utf-8');
+      const parsed = JSON.parse(decoded) as {
+        client_email?: unknown;
+        private_key?: unknown;
+      };
+      const clientEmail = String(parsed.client_email || '').trim();
+      const privateKey = String(parsed.private_key || '').replace(/\\n/g, '\n').trim();
+      if (clientEmail && privateKey.includes('BEGIN') && privateKey.includes('PRIVATE KEY')) {
+        return { clientEmail, privateKey };
+      }
+    } catch {
+      // Malformed env value — treat as unconfigured without logging secrets
+      return null;
+    }
+  }
+
+  const email = String(process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim();
+  const key = String(process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY || '')
+    .replace(/\\n/g, '\n')
+    .trim();
+  if (email && key.includes('BEGIN') && key.includes('PRIVATE KEY')) {
+    return { clientEmail: email, privateKey: key };
+  }
+  return null;
+}
+
+function isServiceAccountMode(): boolean {
+  return Boolean(loadServiceAccountCreds() && getDefaultSpreadsheetId());
+}
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+async function getServiceAccountAccessToken(): Promise<string> {
+  const now = Date.now();
+  if (saTokenCache && now < saTokenCache.expiresAt - 60_000) {
+    return saTokenCache.token;
+  }
+  if (saTokenPromise) {
+    return saTokenPromise;
+  }
+
+  const creds = loadServiceAccountCreds();
+  if (!creds) {
+    const err: Error & { status?: number } = new Error(
+      'Kredensial Google Service Account belum dikonfigurasi pada server.'
+    );
+    err.status = 500;
+    throw err;
+  }
+
+  saTokenPromise = (async () => {
+    const iat = Math.floor(Date.now() / 1000);
+    const exp = iat + 3600;
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claimSet = base64UrlEncode(
+      JSON.stringify({
+        iss: creds.clientEmail,
+        scope: SERVICE_ACCOUNT_SCOPES,
+        aud: 'https://oauth2.googleapis.com/token',
+        iat,
+        exp,
+      })
+    );
+    const unsignedJwt = `${header}.${claimSet}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(unsignedJwt);
+    signer.end();
+    const signature = base64UrlEncode(signer.sign(creds.privateKey));
+    const assertion = `${unsignedJwt}.${signature}`;
+
+    const body = new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    });
+
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(
+        `Gagal mendapatkan token Service Account Google (${res.status}): ${txt.slice(0, 160)}`
+      );
+    }
+    const json = (await res.json()) as { access_token?: string; expires_in?: number };
+    if (!json.access_token) {
+      throw new Error('Respons token Google Service Account tidak valid.');
+    }
+    const ttlMs = Math.max(60, Number(json.expires_in || 3600)) * 1000;
+    saTokenCache = { token: json.access_token, expiresAt: Date.now() + ttlMs };
+    return json.access_token;
+  })();
+
+  try {
+    return await saTokenPromise;
+  } finally {
+    saTokenPromise = null;
+  }
+}
+
+async function getActiveBridge(): Promise<{ spreadsheetId: string; workspaceToken: string } | null> {
+  if (isServiceAccountMode()) {
+    const defaultSheetId = getDefaultSpreadsheetId()!;
+    const workspaceToken = await getServiceAccountAccessToken();
+    return { spreadsheetId: defaultSheetId, workspaceToken };
+  }
+  if (!publicBridge) return null;
+  return { spreadsheetId: publicBridge.spreadsheetId, workspaceToken: publicBridge.workspaceToken };
+}
+
 function nowWib(): string {
   const formatter = new Intl.DateTimeFormat('sv-SE', {
     timeZone: 'Asia/Jakarta',
@@ -307,9 +458,14 @@ async function getSpreadsheetMeta(spreadsheetId: string, token: string) {
   const res = await googleFetch(url, token);
   if (!res.ok) {
     const txt = await res.text();
-    const err: Error & { status?: number } = new Error(
-      `Gagal mengakses spreadsheet (${res.status}): ${txt.slice(0, 200)}`
-    );
+    const isPermDenied = res.status === 403 && txt.includes('PERMISSION_DENIED');
+    const isApiDisabled = res.status === 403 && txt.includes('SERVICE_DISABLED');
+    const message = isPermDenied
+      ? 'Akses Google Spreadsheet ditolak (403): akun Google / Service Account ini belum diberi akses Editor pada spreadsheet tersebut. Buka spreadsheet → klik Share → tambahkan email Service Account (client_email) sebagai Editor.'
+      : isApiDisabled
+        ? 'Google Sheets API belum diaktifkan di Google Cloud Console untuk project ini. Aktifkan Google Sheets API lalu coba lagi.'
+        : `Gagal mengakses spreadsheet (${res.status}): ${txt.slice(0, 200)}`;
+    const err: Error & { status?: number } = new Error(message);
     err.status = res.status;
     throw err;
   }
@@ -469,7 +625,9 @@ async function findOrCreateDriveFolder(
     : ` and 'root' in parents`;
   const q = `name='${escapedName}' and mimeType='application/vnd.google-apps.folder' and trashed=false${parentClause}`;
   const searchRes = await googleFetch(
-    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`,
+    `${DRIVE_API}/files?q=${encodeURIComponent(
+      q
+    )}&fields=files(id,name)&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true`,
     token
   );
   if (searchRes.ok) {
@@ -478,15 +636,19 @@ async function findOrCreateDriveFolder(
       return data.files[0].id;
     }
   }
-  const createRes = await googleFetch(`${DRIVE_API}/files?fields=id,name`, token, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      name,
-      mimeType: 'application/vnd.google-apps.folder',
-      ...(parentId ? { parents: [parentId] } : {}),
-    }),
-  });
+  const createRes = await googleFetch(
+    `${DRIVE_API}/files?fields=id,name&supportsAllDrives=true`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        mimeType: 'application/vnd.google-apps.folder',
+        ...(parentId ? { parents: [parentId] } : {}),
+      }),
+    }
+  );
   if (!createRes.ok) {
     const txt = await createRes.text();
     throw new Error(`Gagal membuat folder Google Drive '${name}': ${txt.slice(0, 200)}`);
@@ -515,7 +677,7 @@ async function uploadMultipartToDrive(
   const body = Buffer.concat([preamble, contentBuffer, ending]);
 
   const res = await googleFetch(
-    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,webViewLink,name`,
+    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,webViewLink,name&supportsAllDrives=true`,
     token,
     {
       method: 'POST',
@@ -527,6 +689,11 @@ async function uploadMultipartToDrive(
   );
   if (!res.ok) {
     const txt = await res.text();
+    if (txt.includes('storageQuotaExceeded')) {
+      throw new Error(
+        'Kuota penyimpanan Google Drive Service Account tidak tersedia untuk folder My Drive biasa. Gunakan Shared Drive (Google Workspace) atau atur GOOGLE_DRIVE_FOTO_FOLDER_ID ke folder di dalam Shared Drive.'
+      );
+    }
     throw new Error(`Gagal mengunggah file ke Google Drive: ${txt.slice(0, 200)}`);
   }
   const json = (await res.json()) as { id: string; webViewLink?: string };
@@ -836,6 +1003,24 @@ function getWorkspaceToken(req: express.Request): string {
   return token;
 }
 
+async function resolveWorkspaceToken(
+  req: express.Request
+): Promise<{ token: string; isBrowserToken: boolean }> {
+  const headerToken = String(req.headers['x-workspace-token'] || '').trim();
+  if (headerToken) {
+    return { token: headerToken, isBrowserToken: true };
+  }
+  if (isServiceAccountMode()) {
+    const token = await getServiceAccountAccessToken();
+    return { token, isBrowserToken: false };
+  }
+  const err: Error & { status?: number } = new Error(
+    'Token koneksi Google Workspace tidak ditemukan. Silakan masuk dengan Google terlebih dahulu.'
+  );
+  err.status = 401;
+  throw err;
+}
+
 function cekSesi_(req: express.Request): SessionData {
   const authHeader = String(req.headers.authorization || '');
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -884,11 +1069,12 @@ async function startServer() {
   // =========================================================================
   app.get('/api/public/status', async (_req, res) => {
     try {
-      if (!publicBridge) {
+      const bridge = await getActiveBridge();
+      if (!bridge) {
         res.json({ ready: false, activeTahap: null, desaList: DEFAULT_DESA_LIST });
         return;
       }
-      const { spreadsheetId, workspaceToken } = publicBridge;
+      const { spreadsheetId, workspaceToken } = bridge;
       const [tahapTable, rekonTable] = await Promise.all([
         readSheetTable(spreadsheetId, 'Tahap', workspaceToken),
         readSheetTable(spreadsheetId, 'RekonKesehatan', workspaceToken),
@@ -914,21 +1100,24 @@ async function startServer() {
           : null,
         desaList: Array.from(desaSet).sort((a, b) => a.localeCompare(b, 'id')),
       });
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unknown';
+      console.error('[public/status] gagal membaca Google Sheets:', msg.slice(0, 160));
       res.json({ ready: false, activeTahap: null, desaList: DEFAULT_DESA_LIST });
     }
   });
 
   app.post('/api/public/lapor', async (req, res) => {
     try {
-      if (!publicBridge) {
+      const bridge = await getActiveBridge();
+      if (!bridge) {
         res.status(503).json({
           error:
             'Portal laporan belum terhubung dengan Google Sheets. Mohon hubungi Admin PKH untuk mengaktifkan sistem.',
         });
         return;
       }
-      const { spreadsheetId, workspaceToken } = publicBridge;
+      const { spreadsheetId, workspaceToken } = bridge;
       const {
         desa,
         noKK,
@@ -1062,7 +1251,9 @@ async function startServer() {
         }
       }
 
-      const rootFotoFolder = await findOrCreateDriveFolder(FOTO_FOLDER_NAME, null, workspaceToken);
+      const rootFotoFolder =
+        getConfiguredDriveFolderId('GOOGLE_DRIVE_FOTO_FOLDER_ID') ||
+        (await findOrCreateDriveFolder(FOTO_FOLDER_NAME, null, workspaceToken));
       const tahapFotoFolder = await findOrCreateDriveFolder(kodeTahap, rootFotoFolder, workspaceToken);
       const safeAnggotaPart =
         verifiedAnggotaId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60) || 'UMUM';
@@ -1140,7 +1331,8 @@ async function startServer() {
         bucket.count += 1;
       }
 
-      if (!publicBridge) {
+      const bridge = await getActiveBridge();
+      if (!bridge) {
         res.status(503).json({
           error:
             'Portal laporan belum terhubung dengan Google Sheets. Mohon hubungi Admin PKH untuk mengaktifkan sistem.',
@@ -1157,7 +1349,7 @@ async function startServer() {
         return;
       }
 
-      const { spreadsheetId, workspaceToken } = publicBridge;
+      const { spreadsheetId, workspaceToken } = bridge;
       const [tahapTable, rekonTable, anggotaTable] = await Promise.all([
         readSheetTable(spreadsheetId, 'Tahap', workspaceToken),
         readSheetTable(spreadsheetId, 'RekonKesehatan', workspaceToken),
@@ -1239,9 +1431,10 @@ async function startServer() {
   // GOOGLE WORKSPACE SPREADSHEET & DRIVE SETUP
   // =========================================================================
   app.get('/api/workspace/config', (_req, res) => {
-    const raw = String(process.env.DEFAULT_SPREADSHEET_ID || '').trim();
-    const valid = /^[a-zA-Z0-9_-]{10,120}$/.test(raw) ? raw : null;
-    res.json({ defaultSpreadsheetId: valid });
+    res.json({
+      defaultSpreadsheetId: getDefaultSpreadsheetId(),
+      serviceAccountMode: isServiceAccountMode(),
+    });
   });
 
   app.get('/api/workspace/spreadsheets', async (req, res) => {
@@ -1270,11 +1463,16 @@ async function startServer() {
 
   app.post('/api/workspace/init', async (req, res) => {
     try {
-      const token = getWorkspaceToken(req);
-      const existingIdRaw = req.body?.spreadsheetId;
+      const { token, isBrowserToken } = await resolveWorkspaceToken(req);
       let spreadsheetId: string;
+      const existingIdRaw = req.body?.spreadsheetId;
 
-      if (existingIdRaw) {
+      if (!isBrowserToken) {
+        // Without a browser Google token, restrict sheet initialization to Admin PKH on DEFAULT_SPREADSHEET_ID
+        const session = cekSesi_(req);
+        requireAdmin(session);
+        spreadsheetId = getDefaultSpreadsheetId()!;
+      } else if (existingIdRaw) {
         spreadsheetId = safeSpreadsheetId(existingIdRaw);
       } else {
         // Check if app already created one with the exact name
@@ -1320,8 +1518,10 @@ async function startServer() {
 
       await ensureAllSheetsAndHeaders(spreadsheetId, token);
       const [arsipFolderId, fotoFolderId] = await Promise.all([
-        findOrCreateDriveFolder(ARSIP_FOLDER_NAME, null, token),
-        findOrCreateDriveFolder(FOTO_FOLDER_NAME, null, token),
+        getConfiguredDriveFolderId('GOOGLE_DRIVE_ARSIP_FOLDER_ID') ||
+          findOrCreateDriveFolder(ARSIP_FOLDER_NAME, null, token),
+        getConfiguredDriveFolderId('GOOGLE_DRIVE_FOTO_FOLDER_ID') ||
+          findOrCreateDriveFolder(FOTO_FOLDER_NAME, null, token),
       ]);
 
       const meta = await getSpreadsheetMeta(spreadsheetId, token);
@@ -1334,7 +1534,9 @@ async function startServer() {
       );
       const activeTahapRow = tahapTable.rows.find((r) => r.data.StatusAktif === 'Aktif');
 
-      publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+      if (isBrowserToken) {
+        publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+      }
 
       res.json({
         spreadsheetId,
@@ -1353,8 +1555,10 @@ async function startServer() {
 
   app.post('/api/workspace/status', async (req, res) => {
     try {
-      const token = getWorkspaceToken(req);
-      const spreadsheetId = safeSpreadsheetId(req.body?.spreadsheetId);
+      const { token, isBrowserToken } = await resolveWorkspaceToken(req);
+      const spreadsheetId = isBrowserToken
+        ? safeSpreadsheetId(req.body?.spreadsheetId)
+        : getDefaultSpreadsheetId()!;
       const meta = await getSpreadsheetMeta(spreadsheetId, token);
       const existingTitles = new Set(meta.sheets.map((s) => s.properties.title));
       const missingSheets = REQUIRED_SHEETS.filter((s) => !existingTitles.has(s));
@@ -1371,7 +1575,9 @@ async function startServer() {
         );
         const activeRow = tahapTable.rows.find((r) => r.data.StatusAktif === 'Aktif');
         tahapAktif = activeRow ? rowToTahap(activeRow.data) : null;
-        publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+        if (isBrowserToken) {
+          publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+        }
       }
 
       res.json({
@@ -1394,8 +1600,10 @@ async function startServer() {
   // =========================================================================
   app.post('/api/auth/setup-admin', async (req, res) => {
     try {
-      const token = getWorkspaceToken(req);
-      const spreadsheetId = safeSpreadsheetId(req.body?.spreadsheetId);
+      const { token, isBrowserToken } = await resolveWorkspaceToken(req);
+      const spreadsheetId = isBrowserToken
+        ? safeSpreadsheetId(req.body?.spreadsheetId)
+        : getDefaultSpreadsheetId()!;
       const username = String(req.body?.username || '').trim().toLowerCase();
       const namaLengkap = String(req.body?.namaLengkap || '').trim();
       const password = String(req.body?.password || '');
@@ -1458,7 +1666,9 @@ async function startServer() {
         createdAt: Date.now(),
       };
       sessions.set(sessionToken, session);
-      publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+      if (isBrowserToken) {
+        publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+      }
 
       res.json({
         sessionToken,
@@ -1478,8 +1688,10 @@ async function startServer() {
 
   app.post('/api/auth/login', async (req, res) => {
     try {
-      const token = getWorkspaceToken(req);
-      const spreadsheetId = safeSpreadsheetId(req.body?.spreadsheetId);
+      const { token, isBrowserToken } = await resolveWorkspaceToken(req);
+      const spreadsheetId = isBrowserToken
+        ? safeSpreadsheetId(req.body?.spreadsheetId)
+        : getDefaultSpreadsheetId()!;
       const username = String(req.body?.username || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
 
@@ -1514,7 +1726,9 @@ async function startServer() {
         createdAt: Date.now(),
       };
       sessions.set(sessionToken, session);
-      publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+      if (isBrowserToken) {
+        publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+      }
 
       res.json({
         sessionToken,
@@ -1540,9 +1754,11 @@ async function startServer() {
   app.get('/api/data/bootstrap', async (req, res) => {
     try {
       const session = cekSesi_(req);
-      const token = getWorkspaceToken(req);
+      const { token, isBrowserToken } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
-      publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+      if (isBrowserToken) {
+        publicBridge = { spreadsheetId, workspaceToken: token, updatedAt: Date.now() };
+      }
 
       const [
         tahapTable,
@@ -1624,7 +1840,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const { kodeTahap, rows } = req.body || {};
 
@@ -1686,7 +1902,7 @@ async function startServer() {
   app.post('/api/rekon/claim', async (req, res) => {
     try {
       const session = cekSesi_(req);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const { kpmIds, kodeTahap, pendamping } = req.body || {};
 
@@ -1778,7 +1994,7 @@ async function startServer() {
   app.post('/api/anggota/sync', async (req, res) => {
     try {
       const session = cekSesi_(req);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const kodeTahap = String(req.body?.kodeTahap || '').trim();
       const copyFromTahap = String(req.body?.copyFromTahap || '').trim();
@@ -1954,7 +2170,7 @@ async function startServer() {
   app.put('/api/anggota/batch-save', async (req, res) => {
     try {
       const session = cekSesi_(req);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const items = req.body?.items;
 
@@ -2025,7 +2241,7 @@ async function startServer() {
   app.post('/api/anggota/add', async (req, res) => {
     try {
       const session = cekSesi_(req);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const { kpmId, kodeTahap, kategori, namaAnggota, nik } = req.body || {};
 
@@ -2091,7 +2307,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const id = String(req.params.id || '');
 
@@ -2131,7 +2347,7 @@ async function startServer() {
   app.post('/api/foto/verify', async (req, res) => {
     try {
       const session = cekSesi_(req);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const { id, statusVerifikasi, catatanPetugas } = req.body || {};
 
@@ -2175,7 +2391,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const id = String(req.params.id || '');
       const fotoTable = await readSheetTable(spreadsheetId, 'FotoKegiatan', token);
@@ -2195,10 +2411,10 @@ async function startServer() {
   app.get('/api/drive/image/:fileId', async (req, res) => {
     try {
       cekSesi_(req);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const fileId = safeDriveId(req.params.fileId);
       const driveRes = await googleFetch(
-        `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`,
+        `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
         token
       );
       if (!driveRes.ok) {
@@ -2223,7 +2439,7 @@ async function startServer() {
   app.post('/api/arsip/save', async (req, res) => {
     try {
       const session = cekSesi_(req);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const { kodeTahap, desa, pendamping, faskes, kategori, jumlahJiwa, htmlContent } =
         req.body || {};
@@ -2234,7 +2450,9 @@ async function startServer() {
         return;
       }
 
-      const rootFolder = await findOrCreateDriveFolder(ARSIP_FOLDER_NAME, null, token);
+      const rootFolder =
+        getConfiguredDriveFolderId('GOOGLE_DRIVE_ARSIP_FOLDER_ID') ||
+        (await findOrCreateDriveFolder(ARSIP_FOLDER_NAME, null, token));
       const tahapFolder = await findOrCreateDriveFolder(cleanTahap, rootFolder, token);
       const safeDesa = String(desa || 'SemuaDesa').replace(/[^a-zA-Z0-9_-]/g, '_');
       const safeKat = String(kategori || 'Semua').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -2281,7 +2499,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const b = req.body || {};
 
@@ -2326,7 +2544,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const id = String(req.params.id || '');
       const b = req.body || {};
@@ -2383,7 +2601,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const nama = String(req.body?.NamaPendamping || '').trim();
       if (nama.length < 2) {
@@ -2412,7 +2630,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const id = String(req.params.id || '');
       const table = await readSheetTable(spreadsheetId, 'Pendamping', token);
@@ -2454,7 +2672,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const b = req.body || {};
       const username = String(b.Username || '').trim().toLowerCase();
@@ -2510,7 +2728,7 @@ async function startServer() {
     try {
       const session = cekSesi_(req);
       requireAdmin(session);
-      const token = getWorkspaceToken(req);
+      const { token } = await resolveWorkspaceToken(req);
       const spreadsheetId = session.spreadsheetId;
       const id = String(req.params.id || '');
       const b = req.body || {};
