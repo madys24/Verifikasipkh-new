@@ -328,6 +328,57 @@ async function getActiveBridge(): Promise<{ spreadsheetId: string; workspaceToke
   return { spreadsheetId: publicBridge.spreadsheetId, workspaceToken: publicBridge.workspaceToken };
 }
 
+function classifyBridgeError(
+  err: unknown
+): 'permission_denied' | 'api_disabled' | 'not_found' | 'error' {
+  const e = err as (Error & { status?: number }) | null;
+  const msg = String(e?.message || '');
+  if (msg.includes('SERVICE_DISABLED') || msg.includes('API belum diaktifkan')) {
+    return 'api_disabled';
+  }
+  if (e?.status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+    return 'permission_denied';
+  }
+  if (e?.status === 404 || msg.includes('NOT_FOUND') || msg.includes('tidak ditemukan')) {
+    return 'not_found';
+  }
+  return 'error';
+}
+
+async function withActiveBridge<T>(
+  fn: (bridge: { spreadsheetId: string; workspaceToken: string }) => Promise<T>
+): Promise<{ found: true; result: T } | { found: false }> {
+  const candidates: Array<() => Promise<{ spreadsheetId: string; workspaceToken: string }>> = [];
+  if (isServiceAccountMode()) {
+    const defaultSheetId = getDefaultSpreadsheetId()!;
+    candidates.push(async () => ({
+      spreadsheetId: defaultSheetId,
+      workspaceToken: await getServiceAccountAccessToken(),
+    }));
+  }
+  if (publicBridge) {
+    const saved = publicBridge;
+    candidates.push(async () => ({
+      spreadsheetId: saved.spreadsheetId,
+      workspaceToken: saved.workspaceToken,
+    }));
+  }
+  if (candidates.length === 0) {
+    return { found: false };
+  }
+  let lastErr: unknown = null;
+  for (const getCandidate of candidates) {
+    try {
+      const bridge = await getCandidate();
+      const result = await fn(bridge);
+      return { found: true, result };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 function nowWib(): string {
   const formatter = new Intl.DateTimeFormat('sv-SE', {
     timeZone: 'Asia/Jakarta',
@@ -495,7 +546,17 @@ async function readSheetTable(
   );
   if (!res.ok) {
     const txt = await res.text();
-    throw new Error(`Gagal membaca sheet ${sheetName}: ${txt.slice(0, 200)}`);
+    const isPermDenied = res.status === 403 && txt.includes('PERMISSION_DENIED');
+    const isApiDisabled = res.status === 403 && txt.includes('SERVICE_DISABLED');
+    const err: Error & { status?: number } = new Error(
+      isPermDenied
+        ? `Akses sheet ${sheetName} ditolak (403 PERMISSION_DENIED): pastikan email Service Account (client_email) sudah di-Share sebagai Editor pada Google Spreadsheet.`
+        : isApiDisabled
+          ? `Google Sheets API belum diaktifkan di Google Cloud Console (SERVICE_DISABLED).`
+          : `Gagal membaca sheet ${sheetName}: ${txt.slice(0, 200)}`
+    );
+    err.status = res.status;
+    throw err;
   }
   const json = (await res.json()) as { values?: Array<Array<string | number | boolean>> };
   const values = json.values || [];
@@ -1069,47 +1130,68 @@ async function startServer() {
   // =========================================================================
   app.get('/api/public/status', async (_req, res) => {
     try {
-      const bridge = await getActiveBridge();
-      if (!bridge) {
-        res.json({ ready: false, activeTahap: null, desaList: DEFAULT_DESA_LIST });
+      const outcome = await withActiveBridge(async ({ spreadsheetId, workspaceToken }) => {
+        const [tahapTable, rekonTable] = await Promise.all([
+          readSheetTable(spreadsheetId, 'Tahap', workspaceToken),
+          readSheetTable(spreadsheetId, 'RekonKesehatan', workspaceToken),
+        ]);
+        const activeRow = tahapTable.rows.find((r) => r.data.StatusAktif === 'Aktif');
+        const desaSet = new Set<string>(DEFAULT_DESA_LIST);
+        rekonTable.rows.forEach((r) => {
+          const d = String(r.data.Desa || r.data.KEL_NAME || '').trim();
+          if (d) desaSet.add(d);
+        });
+        return {
+          ready: true,
+          activeTahap: activeRow
+            ? {
+                KodeTahap: activeRow.data.KodeTahap || '',
+                NamaTahap: activeRow.data.NamaTahap || '',
+                Bulan1: activeRow.data.Bulan1 || '',
+                Bulan2: activeRow.data.Bulan2 || '',
+                Bulan3: activeRow.data.Bulan3 || '',
+                PeriodeLabel: activeRow.data.PeriodeLabel || '',
+                StatusBuka: activeRow.data.StatusBuka === 'Terkunci' ? 'Terkunci' : 'Terbuka',
+              }
+            : null,
+          desaList: Array.from(desaSet).sort((a, b) => a.localeCompare(b, 'id')),
+        };
+      });
+      if (!outcome.found) {
+        res.json({
+          ready: false,
+          diagnostic: 'not_connected',
+          activeTahap: null,
+          desaList: DEFAULT_DESA_LIST,
+        });
         return;
       }
-      const { spreadsheetId, workspaceToken } = bridge;
-      const [tahapTable, rekonTable] = await Promise.all([
-        readSheetTable(spreadsheetId, 'Tahap', workspaceToken),
-        readSheetTable(spreadsheetId, 'RekonKesehatan', workspaceToken),
-      ]);
-      const activeRow = tahapTable.rows.find((r) => r.data.StatusAktif === 'Aktif');
-      const desaSet = new Set<string>(DEFAULT_DESA_LIST);
-      rekonTable.rows.forEach((r) => {
-        const d = String(r.data.Desa || r.data.KEL_NAME || '').trim();
-        if (d) desaSet.add(d);
-      });
-      res.json({
-        ready: true,
-        activeTahap: activeRow
-          ? {
-              KodeTahap: activeRow.data.KodeTahap || '',
-              NamaTahap: activeRow.data.NamaTahap || '',
-              Bulan1: activeRow.data.Bulan1 || '',
-              Bulan2: activeRow.data.Bulan2 || '',
-              Bulan3: activeRow.data.Bulan3 || '',
-              PeriodeLabel: activeRow.data.PeriodeLabel || '',
-              StatusBuka: activeRow.data.StatusBuka === 'Terkunci' ? 'Terkunci' : 'Terbuka',
-            }
-          : null,
-        desaList: Array.from(desaSet).sort((a, b) => a.localeCompare(b, 'id')),
-      });
+      res.json(outcome.result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'unknown';
-      console.error('[public/status] gagal membaca Google Sheets:', msg.slice(0, 160));
-      res.json({ ready: false, activeTahap: null, desaList: DEFAULT_DESA_LIST });
+      const diagnostic = classifyBridgeError(err);
+      console.error('[public/status] gagal membaca Google Sheets:', msg.slice(0, 180));
+      res.json({
+        ready: false,
+        diagnostic,
+        activeTahap: null,
+        desaList: DEFAULT_DESA_LIST,
+      });
     }
   });
 
   app.post('/api/public/lapor', async (req, res) => {
     try {
-      const bridge = await getActiveBridge();
+      const bridge = await (async () => {
+        const outcome = await withActiveBridge(async (b) => {
+          // Probe lightweight sheet read only if both SA and fallback exist
+          if (isServiceAccountMode() && publicBridge) {
+            await readSheetTable(b.spreadsheetId, 'Tahap', b.workspaceToken);
+          }
+          return b;
+        });
+        return outcome.found ? outcome.result : null;
+      })();
       if (!bridge) {
         res.status(503).json({
           error:
@@ -1331,7 +1413,15 @@ async function startServer() {
         bucket.count += 1;
       }
 
-      const bridge = await getActiveBridge();
+      const bridge = await (async () => {
+        const outcome = await withActiveBridge(async (b) => {
+          if (isServiceAccountMode() && publicBridge) {
+            await readSheetTable(b.spreadsheetId, 'Tahap', b.workspaceToken);
+          }
+          return b;
+        });
+        return outcome.found ? outcome.result : null;
+      })();
       if (!bridge) {
         res.status(503).json({
           error:

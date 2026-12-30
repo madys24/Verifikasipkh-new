@@ -395,12 +395,30 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
           <div className="rounded-xl border border-amber-200 bg-white p-6 text-center">
             <AlertCircle className="mx-auto h-8 w-8 text-amber-600" />
             <h1 className="mt-3 text-lg font-bold text-[#172554]">
-              {serverError ? 'Server Aplikasi Tidak Terjangkau' : 'Portal Belum Diaktifkan'}
+              {serverError
+                ? 'Server Aplikasi Tidak Terjangkau'
+                : portalStatus.diagnostic === 'permission_denied'
+                  ? 'Akses Spreadsheet Ditolak (403)'
+                  : portalStatus.diagnostic === 'api_disabled'
+                    ? 'Google Sheets API Belum Aktif'
+                    : portalStatus.diagnostic === 'not_found'
+                      ? 'Spreadsheet Tidak Ditemukan (404)'
+                      : portalStatus.diagnostic === 'error'
+                        ? 'Gagal Terhubung ke Database'
+                        : 'Portal Belum Diaktifkan'}
             </h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
               {serverError
                 ? serverError
-                : 'Saat ini Admin PKH belum menghubungkan database Google Sheets pada sesi server ini. Silakan coba beberapa saat lagi atau hubungi Pendamping Sosial PKH setempat.'}
+                : portalStatus.diagnostic === 'permission_denied'
+                  ? 'Service Account server sudah aktif, tetapi belum diberi akses Editor pada Google Spreadsheet database. Admin perlu membuka Spreadsheet tersebut → klik Share → tambahkan alamat client_email dari file JSON Service Account sebagai Editor.'
+                  : portalStatus.diagnostic === 'api_disabled'
+                    ? 'Google Sheets API belum diaktifkan di Google Cloud Console pada project Service Account. Aktifkan Google Sheets API dan Google Drive API lalu coba lagi.'
+                    : portalStatus.diagnostic === 'not_found'
+                      ? 'ID Google Spreadsheet pada pengaturan server (DEFAULT_SPREADSHEET_ID) tidak ditemukan. Pastikan ID spreadsheet sudah sesuai.'
+                      : portalStatus.diagnostic === 'error'
+                        ? 'Server gagal membaca Google Sheets saat ini. Periksa izin berbagi spreadsheet atau coba muat ulang beberapa saat lagi.'
+                        : 'Saat ini Admin PKH belum menghubungkan database Google Sheets pada sesi server ini. Silakan coba beberapa saat lagi atau hubungi Pendamping Sosial PKH setempat.'}
             </p>
             <button
               type="button"
