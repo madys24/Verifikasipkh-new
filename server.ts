@@ -248,6 +248,26 @@ function base64UrlEncode(input: string | Buffer): string {
     .replace(/\//g, '_');
 }
 
+function formatGoogleError(txt: string): string {
+  const trimmed = String(txt || '').trim();
+  if (!trimmed) return 'Respons kosong dari Google API';
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: string | { message?: string; status?: string };
+      error_description?: string;
+    };
+    if (typeof parsed.error === 'string') {
+      return (parsed.error_description || parsed.error).replace(/\s+/g, ' ').slice(0, 180);
+    }
+    if (parsed.error?.message) {
+      return String(parsed.error.message).replace(/\s+/g, ' ').slice(0, 180);
+    }
+  } catch {
+    // Not JSON — collapse newlines cleanly
+  }
+  return trimmed.replace(/\s+/g, ' ').slice(0, 180);
+}
+
 async function getServiceAccountAccessToken(): Promise<string> {
   const now = Date.now();
   if (saTokenCache && now < saTokenCache.expiresAt - 60_000) {
@@ -299,7 +319,7 @@ async function getServiceAccountAccessToken(): Promise<string> {
     if (!res.ok) {
       const txt = await res.text();
       throw new Error(
-        `Gagal mendapatkan token Service Account Google (${res.status}): ${txt.slice(0, 160)}`
+        `Gagal mendapatkan token Service Account Google (${res.status}): ${formatGoogleError(txt)}`
       );
     }
     const json = (await res.json()) as { access_token?: string; expires_in?: number };
@@ -330,7 +350,7 @@ async function getActiveBridge(): Promise<{ spreadsheetId: string; workspaceToke
 
 function classifyBridgeError(
   err: unknown
-): 'permission_denied' | 'api_disabled' | 'not_found' | 'error' {
+): 'permission_denied' | 'api_disabled' | 'not_found' | 'missing_sheets' | 'error' {
   const e = err as (Error & { status?: number }) | null;
   const msg = String(e?.message || '');
   if (msg.includes('SERVICE_DISABLED') || msg.includes('API belum diaktifkan')) {
@@ -338,6 +358,9 @@ function classifyBridgeError(
   }
   if (e?.status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
     return 'permission_denied';
+  }
+  if (msg.includes('Unable to parse range') || msg.includes('belum memiliki tab')) {
+    return 'missing_sheets';
   }
   if (e?.status === 404 || msg.includes('NOT_FOUND') || msg.includes('tidak ditemukan')) {
     return 'not_found';
@@ -515,7 +538,7 @@ async function getSpreadsheetMeta(spreadsheetId: string, token: string) {
       ? 'Akses Google Spreadsheet ditolak (403): akun Google / Service Account ini belum diberi akses Editor pada spreadsheet tersebut. Buka spreadsheet → klik Share → tambahkan email Service Account (client_email) sebagai Editor.'
       : isApiDisabled
         ? 'Google Sheets API belum diaktifkan di Google Cloud Console untuk project ini. Aktifkan Google Sheets API lalu coba lagi.'
-        : `Gagal mengakses spreadsheet (${res.status}): ${txt.slice(0, 200)}`;
+        : `Gagal mengakses spreadsheet (${res.status}): ${formatGoogleError(txt)}`;
     const err: Error & { status?: number } = new Error(message);
     err.status = res.status;
     throw err;
@@ -548,12 +571,15 @@ async function readSheetTable(
     const txt = await res.text();
     const isPermDenied = res.status === 403 && txt.includes('PERMISSION_DENIED');
     const isApiDisabled = res.status === 403 && txt.includes('SERVICE_DISABLED');
+    const isMissingTab = txt.includes('Unable to parse range');
     const err: Error & { status?: number } = new Error(
       isPermDenied
         ? `Akses sheet ${sheetName} ditolak (403 PERMISSION_DENIED): pastikan email Service Account (client_email) sudah di-Share sebagai Editor pada Google Spreadsheet.`
         : isApiDisabled
           ? `Google Sheets API belum diaktifkan di Google Cloud Console (SERVICE_DISABLED).`
-          : `Gagal membaca sheet ${sheetName}: ${txt.slice(0, 200)}`
+          : isMissingTab
+            ? `Spreadsheet belum memiliki tab '${sheetName}'. Pastikan DEFAULT_SPREADSHEET_ID mengarah ke spreadsheet database yang benar.`
+            : `Gagal membaca sheet ${sheetName}: ${formatGoogleError(txt)}`
     );
     err.status = res.status;
     throw err;
@@ -603,7 +629,7 @@ async function appendSheetRows(
   );
   if (!res.ok) {
     const txt = await res.text();
-    throw new Error(`Gagal menambah baris ke ${sheetName}: ${txt.slice(0, 200)}`);
+    throw new Error(`Gagal menambah baris ke ${sheetName}: ${formatGoogleError(txt)}`);
   }
 }
 
@@ -634,7 +660,7 @@ async function updateSheetRowsBatch(
   );
   if (!res.ok) {
     const txt = await res.text();
-    throw new Error(`Gagal memperbarui baris di ${sheetName}: ${txt.slice(0, 200)}`);
+    throw new Error(`Gagal memperbarui baris di ${sheetName}: ${formatGoogleError(txt)}`);
   }
 }
 
@@ -671,7 +697,7 @@ async function deleteSheetRow(
   );
   if (!res.ok) {
     const txt = await res.text();
-    throw new Error(`Gagal menghapus baris di ${sheetName}: ${txt.slice(0, 200)}`);
+    throw new Error(`Gagal menghapus baris di ${sheetName}: ${formatGoogleError(txt)}`);
   }
 }
 
@@ -712,7 +738,7 @@ async function findOrCreateDriveFolder(
   );
   if (!createRes.ok) {
     const txt = await createRes.text();
-    throw new Error(`Gagal membuat folder Google Drive '${name}': ${txt.slice(0, 200)}`);
+    throw new Error(`Gagal membuat folder Google Drive '${name}': ${formatGoogleError(txt)}`);
   }
   const created = (await createRes.json()) as { id: string };
   return created.id;
@@ -755,7 +781,7 @@ async function uploadMultipartToDrive(
         'Kuota penyimpanan Google Drive Service Account tidak tersedia untuk folder My Drive biasa. Gunakan Shared Drive (Google Workspace) atau atur GOOGLE_DRIVE_FOTO_FOLDER_ID ke folder di dalam Shared Drive.'
       );
     }
-    throw new Error(`Gagal mengunggah file ke Google Drive: ${txt.slice(0, 200)}`);
+    throw new Error(`Gagal mengunggah file ke Google Drive: ${formatGoogleError(txt)}`);
   }
   const json = (await res.json()) as { id: string; webViewLink?: string };
   return {
@@ -794,7 +820,7 @@ async function ensureAllSheetsAndHeaders(spreadsheetId: string, token: string) {
     );
     if (!res.ok) {
       const txt = await res.text();
-      throw new Error(`Gagal membuat tab sheet: ${txt.slice(0, 200)}`);
+      throw new Error(`Gagal membuat tab sheet: ${formatGoogleError(txt)}`);
     }
   }
 
@@ -1170,7 +1196,7 @@ async function startServer() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'unknown';
       const diagnostic = classifyBridgeError(err);
-      console.error('[public/status] gagal membaca Google Sheets:', msg.slice(0, 180));
+      console.warn(`[public/status] (${diagnostic}): ${msg.replace(/\s+/g, ' ').slice(0, 180)}`);
       res.json({
         ready: false,
         diagnostic,
@@ -1540,7 +1566,7 @@ async function startServer() {
       );
       if (!driveRes.ok) {
         const txt = await driveRes.text();
-        throw new Error(`Gagal memuat daftar spreadsheet: ${txt.slice(0, 200)}`);
+        throw new Error(`Gagal memuat daftar spreadsheet: ${formatGoogleError(txt)}`);
       }
       const data = (await driveRes.json()) as {
         files?: Array<{ id: string; name: string; modifiedTime?: string }>;
@@ -1599,7 +1625,7 @@ async function startServer() {
           });
           if (!createRes.ok) {
             const txt = await createRes.text();
-            throw new Error(`Gagal membuat Google Spreadsheet baru: ${txt.slice(0, 200)}`);
+            throw new Error(`Gagal membuat Google Spreadsheet baru: ${formatGoogleError(txt)}`);
           }
           const created = (await createRes.json()) as { spreadsheetId: string };
           spreadsheetId = created.spreadsheetId;

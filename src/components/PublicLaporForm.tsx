@@ -401,8 +401,10 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
                   ? 'Akses Spreadsheet Ditolak (403)'
                   : portalStatus.diagnostic === 'api_disabled'
                     ? 'Google Sheets API Belum Aktif'
-                    : portalStatus.diagnostic === 'not_found'
-                      ? 'Spreadsheet Tidak Ditemukan (404)'
+                  : portalStatus.diagnostic === 'not_found'
+                    ? 'Spreadsheet Tidak Ditemukan (404)'
+                    : portalStatus.diagnostic === 'missing_sheets'
+                      ? 'Tab Spreadsheet Belum Lengkap'
                       : portalStatus.diagnostic === 'error'
                         ? 'Gagal Terhubung ke Database'
                         : 'Portal Belum Diaktifkan'}
@@ -416,9 +418,11 @@ export const PublicLaporForm: React.FC<PublicLaporFormProps> = ({
                     ? 'Google Sheets API belum diaktifkan di Google Cloud Console pada project Service Account. Aktifkan Google Sheets API dan Google Drive API lalu coba lagi.'
                     : portalStatus.diagnostic === 'not_found'
                       ? 'ID Google Spreadsheet pada pengaturan server (DEFAULT_SPREADSHEET_ID) tidak ditemukan. Pastikan ID spreadsheet sudah sesuai.'
-                      : portalStatus.diagnostic === 'error'
-                        ? 'Server gagal membaca Google Sheets saat ini. Periksa izin berbagi spreadsheet atau coba muat ulang beberapa saat lagi.'
-                        : 'Saat ini Admin PKH belum menghubungkan database Google Sheets pada sesi server ini. Silakan coba beberapa saat lagi atau hubungi Pendamping Sosial PKH setempat.'}
+                      : portalStatus.diagnostic === 'missing_sheets'
+                        ? 'Server sudah berhasil mengakses Google Spreadsheet, tetapi 7 tab wajib (Tahap, RekonKesehatan, AnggotaKesehatan, FotoKegiatan, LogVerifikasi, Pendamping, Pengguna) belum ditemukan. Periksa apakah DEFAULT_SPREADSHEET_ID sudah mengarah ke spreadsheet database yang benar.'
+                        : portalStatus.diagnostic === 'error'
+                          ? 'Server gagal membaca Google Sheets saat ini. Periksa izin berbagi spreadsheet atau coba muat ulang beberapa saat lagi.'
+                          : 'Saat ini Admin PKH belum menghubungkan database Google Sheets pada sesi server ini. Silakan coba beberapa saat lagi atau hubungi Pendamping Sosial PKH setempat.'}
             </p>
             <button
               type="button"

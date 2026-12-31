@@ -586,22 +586,44 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
               <span className="font-mono text-xs">{wsStatus.missingSheets.join(', ')}</span>.
             </p>
             <div className="mt-6 flex flex-wrap gap-3">
+              {workspaceToken ? (
+                <button
+                  type="button"
+                  onClick={() => handleInitSpreadsheet(wsStatus.spreadsheetId, false)}
+                  disabled={busyAction !== null}
+                  className="rounded-lg bg-[#059669] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#047857]"
+                >
+                  Lengkapi Tab Otomatis
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onGoogleSignIn}
+                  disabled={isConnectingGoogle}
+                  className="rounded-lg bg-[#059669] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#047857]"
+                >
+                  Masuk Google untuk Lengkapi Tab
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => handleInitSpreadsheet(wsStatus.spreadsheetId, false)}
-                disabled={busyAction !== null}
-                className="rounded-lg bg-[#059669] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#047857]"
-              >
-                Lengkapi Tab Otomatis
-              </button>
-              <button
-                type="button"
-                onClick={() => setWsStatus(null)}
+                onClick={() => {
+                  setSkipAutoConnect(true);
+                  setWsStatus(null);
+                  setSaFailed(true);
+                }}
                 className="rounded-lg border border-slate-300 px-5 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
               >
                 Pilih Spreadsheet Lain
               </button>
             </div>
+            {!workspaceToken && (
+              <p className="mt-3 text-xs text-slate-500">
+                Jika Anda sebenarnya sudah memiliki spreadsheet lain yang berisi data, perbarui
+                variabel <strong>DEFAULT_SPREADSHEET_ID</strong> pada pengaturan server ke ID
+                spreadsheet tersebut.
+              </p>
+            )}
           </div>
         )}
 

@@ -132,7 +132,13 @@ export interface PenggunaPublic {
 
 export interface PublicPortalStatus {
   ready: boolean;
-  diagnostic?: 'permission_denied' | 'api_disabled' | 'not_found' | 'not_connected' | 'error';
+  diagnostic?:
+    | 'permission_denied'
+    | 'api_disabled'
+    | 'not_found'
+    | 'missing_sheets'
+    | 'not_connected'
+    | 'error';
   activeTahap: {
     KodeTahap: string;
     NamaTahap: string;
