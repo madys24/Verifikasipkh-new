@@ -10,6 +10,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { DatabaseLoadingOverlay } from './DatabaseLoadingOverlay';
 import { apiRequest, ApiError } from '../lib/api';
 import type {
   PenggunaPublic,
@@ -59,6 +60,8 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
   const [wsStatus, setWsStatus] = useState<WorkspaceStatusResponse | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [isAutoChecking, setIsAutoChecking] = useState(false);
+  const [autoStep, setAutoStep] = useState(0);
+  const [autoRetry, setAutoRetry] = useState(0);
   const [skipAutoConnect, setSkipAutoConnect] = useState(false);
   const [saActive, setSaActive] = useState(serviceAccountMode);
   const [saChecked, setSaChecked] = useState(false);
@@ -133,16 +136,46 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
     async (spreadsheetId: string, isAuto = false, useServerCreds = false) => {
       if (!useServerCreds && !workspaceToken) return;
       if (!spreadsheetId.trim()) return;
-      if (isAuto) setIsAutoChecking(true);
-      else setBusyAction('check');
+      if (isAuto) {
+        setIsAutoChecking(true);
+        setAutoStep(1);
+        setAutoRetry(0);
+      } else {
+        setBusyAction('check');
+      }
       setLocalError(null);
       setNotice(null);
       try {
-        const status = await apiRequest<WorkspaceStatusResponse>('/api/workspace/status', {
-          method: 'POST',
-          workspaceToken: useServerCreds ? undefined : workspaceToken || undefined,
-          body: JSON.stringify({ spreadsheetId: spreadsheetId.trim() }),
-        });
+        let status: WorkspaceStatusResponse | null = null;
+        let lastErr: unknown = null;
+        const maxAttempts = useServerCreds ? 3 : 1;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          try {
+            if (attempt > 1) setAutoRetry(attempt);
+            status = await apiRequest<WorkspaceStatusResponse>('/api/workspace/status', {
+              method: 'POST',
+              workspaceToken: useServerCreds ? undefined : workspaceToken || undefined,
+              body: JSON.stringify({ spreadsheetId: spreadsheetId.trim() }),
+            });
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+              throw err;
+            }
+            if (attempt < maxAttempts) {
+              await new Promise((r) => window.setTimeout(r, attempt * 900));
+            }
+          }
+        }
+        if (lastErr || !status) {
+          throw lastErr || new Error('Gagal memeriksa spreadsheet.');
+        }
+        if (isAuto) {
+          setAutoRetry(0);
+          setAutoStep(3);
+        }
         setWsStatus(status);
         setSelectedSpreadsheetId(status.spreadsheetId);
         saveLastSpreadsheetId(status.spreadsheetId);
@@ -173,8 +206,12 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
           setLocalError(err instanceof Error ? err.message : 'Gagal memeriksa spreadsheet.');
         }
       } finally {
-        if (isAuto) setIsAutoChecking(false);
-        else setBusyAction(null);
+        if (isAuto) {
+          setIsAutoChecking(false);
+          setAutoRetry(0);
+        } else {
+          setBusyAction(null);
+        }
       }
     },
     [
@@ -427,20 +464,20 @@ export const StaffAuthFlow: React.FC<StaffAuthFlowProps> = ({
           </div>
         )}
 
-        {/* Auto-connecting to Service Account or remembered/default Google Spreadsheet */}
-        {!wsStatus && isAutoChecking && (
-          <div className="rounded-xl border border-slate-200 bg-white p-8 sm:p-10 text-center">
-            <RefreshCw className="mx-auto h-7 w-7 animate-spin text-[#1e3a8a]" />
-            <h2 className="mt-4 text-lg font-bold text-[#172554]">
-              Membuka Database PKH...
-            </h2>
-            <p className="mt-1.5 text-sm text-slate-500">
-              {saActive
-                ? 'Menghubungkan otomatis ke database melalui server.'
-                : `Menghubungkan ke spreadsheet terakhir yang digunakan (${googleEmail || 'akun Google'}).`}
-            </p>
-          </div>
-        )}
+        {/* Auto-connecting frosted overlay matching dashboard loader */}
+        <DatabaseLoadingOverlay
+          open={!wsStatus && isAutoChecking}
+          title="Menghubungkan ke Database"
+          activeStep={autoStep}
+          retryAttempt={autoRetry}
+          maxRetries={3}
+          steps={[
+            { label: 'Menghubungkan ke server Google' },
+            { label: 'Memverifikasi database spreadsheet' },
+            { label: 'Memeriksa tahap aktif & hak akses' },
+            { label: 'Menyiapkan halaman login' },
+          ]}
+        />
 
         {/* Step 1: Connect Google Sheets & Drive (hidden while auto-checking or when Service Account is ready) */}
         {!workspaceToken && !isAutoChecking && (!saActive || saFailed) && (

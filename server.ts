@@ -268,10 +268,13 @@ function formatGoogleError(txt: string): string {
   return trimmed.replace(/\s+/g, ' ').slice(0, 180);
 }
 
-async function getServiceAccountAccessToken(): Promise<string> {
+async function getServiceAccountAccessToken(forceRefresh = false): Promise<string> {
   const now = Date.now();
-  if (saTokenCache && now < saTokenCache.expiresAt - 60_000) {
+  if (!forceRefresh && saTokenCache && now < saTokenCache.expiresAt - 60_000) {
     return saTokenCache.token;
+  }
+  if (forceRefresh) {
+    saTokenCache = null;
   }
   if (saTokenPromise) {
     return saTokenPromise;
@@ -376,7 +379,11 @@ async function withActiveBridge<T>(
     const defaultSheetId = getDefaultSpreadsheetId()!;
     candidates.push(async () => ({
       spreadsheetId: defaultSheetId,
-      workspaceToken: await getServiceAccountAccessToken(),
+      workspaceToken: await getServiceAccountAccessToken(false),
+    }));
+    candidates.push(async () => ({
+      spreadsheetId: defaultSheetId,
+      workspaceToken: await getServiceAccountAccessToken(true),
     }));
   }
   if (publicBridge) {

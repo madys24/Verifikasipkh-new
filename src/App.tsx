@@ -28,6 +28,7 @@ import { FotoVerifikasiView } from './components/FotoVerifikasiView';
 import { TahapSettingsView } from './components/TahapSettingsView';
 import { PenggunaPendampingView } from './components/PenggunaPendampingView';
 import { ConfirmModal } from './components/ConfirmModal';
+import { DatabaseLoadingOverlay } from './components/DatabaseLoadingOverlay';
 import {
   DAFTAR_DESA_BAKI_DEFAULT,
   type ActiveMenu,
@@ -100,6 +101,9 @@ export default function App() {
   const [logList, setLogList] = useState<LogVerifikasi[]>([]);
   const [penggunaList, setPenggunaList] = useState<PenggunaPublic[]>([]);
   const [isLoadingData, setIsLoadingData] = useState(false);
+  const [bootOverlayOpen, setBootOverlayOpen] = useState(false);
+  const [bootStep, setBootStep] = useState(0);
+  const [bootRetry, setBootRetry] = useState(0);
 
   // Global toast & confirm dialog
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
@@ -134,12 +138,27 @@ export default function App() {
     });
   }, []);
 
-  const loadPublicStatus = useCallback(async () => {
+  const loadPublicStatus = useCallback(async (attempt = 0) => {
     try {
       const data = await apiRequest<PublicPortalStatus>('/api/public/status');
       setPortalStatus(data);
       setPortalServerError(null);
+      if (
+        !data.ready &&
+        (data.diagnostic === 'error' || !data.diagnostic) &&
+        attempt < 2
+      ) {
+        window.setTimeout(() => {
+          void loadPublicStatus(attempt + 1);
+        }, (attempt + 1) * 1800);
+      }
     } catch (err) {
+      if (attempt < 2) {
+        window.setTimeout(() => {
+          void loadPublicStatus(attempt + 1);
+        }, (attempt + 1) * 1800);
+        return;
+      }
       setPortalServerError(
         err instanceof Error
           ? err.message
@@ -161,6 +180,16 @@ export default function App() {
       .catch(() => {
         // Ignore config check error; fallback to manual Google Sign-In
       });
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadPublicStatus();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [loadPublicStatus]);
 
   useEffect(() => {
@@ -235,13 +264,44 @@ export default function App() {
       if ((!wt && !serviceAccountMode) || !st) return;
 
       setIsLoadingData(true);
+      setBootOverlayOpen(true);
+      setBootStep(0);
+      setBootRetry(0);
       try {
         const targetKode = kodeTahapOverride !== undefined ? kodeTahapOverride : selectedKodeTahap;
         const query = targetKode ? `?kodeTahap=${encodeURIComponent(targetKode)}` : '';
-        const data = await apiRequest<BootstrapPayload>(`/api/data/bootstrap${query}`, {
-          workspaceToken: wt || undefined,
-          sessionToken: st,
-        });
+
+        // Step 1 -> Step 2: Connect & fetch with automatic retry for transient hiccups
+        setBootStep(1);
+        let data: BootstrapPayload | null = null;
+        let lastErr: unknown = null;
+        const maxRetries = 3;
+        for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+          try {
+            if (attempt > 1) setBootRetry(attempt);
+            data = await apiRequest<BootstrapPayload>(`/api/data/bootstrap${query}`, {
+              workspaceToken: wt || undefined,
+              sessionToken: st,
+            });
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+              throw err;
+            }
+            if (attempt < maxRetries) {
+              await new Promise((r) => window.setTimeout(r, attempt * 1000));
+            }
+          }
+        }
+        if (lastErr || !data) {
+          throw lastErr || new Error('Gagal memuat data Google Sheets.');
+        }
+
+        // Step 3: Apply & filter state according to role
+        setBootRetry(0);
+        setBootStep(2);
         setTahapList(data.tahapList || []);
         setTahapAktif(data.tahapAktif || null);
         setSelectedKodeTahap(data.selectedKode || data.tahapAktif?.KodeTahap || '');
@@ -252,6 +312,11 @@ export default function App() {
         setLogList(data.logList || []);
         setPenggunaList(data.penggunaList || []);
         void loadPublicStatus();
+
+        // Step 4: Smoothly finish view preparation
+        setBootStep(3);
+        await new Promise((r) => window.setTimeout(r, 220));
+        setBootStep(4);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setSessionToken(null);
@@ -263,6 +328,8 @@ export default function App() {
         showToast(err instanceof Error ? err.message : 'Gagal memuat data Google Sheets.', 'error');
       } finally {
         setIsLoadingData(false);
+        setBootOverlayOpen(false);
+        setBootRetry(0);
       }
     },
     [workspaceToken, serviceAccountMode, sessionToken, selectedKodeTahap, loadPublicStatus, showToast]
@@ -615,6 +682,15 @@ export default function App() {
           {toast.msg}
         </div>
       )}
+
+      {/* Frosted Step-by-Step Database Loading Overlay */}
+      <DatabaseLoadingOverlay
+        open={bootOverlayOpen && screen === 'app'}
+        title="Memuat Data Beranda"
+        activeStep={bootStep}
+        retryAttempt={bootRetry}
+        maxRetries={3}
+      />
 
       {/* Global Confirmation Modal for Google Sheets / Drive mutations */}
       <ConfirmModal
